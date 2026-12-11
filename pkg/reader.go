@@ -72,18 +72,30 @@ type ElfReader struct {
 	dynamicVaddr uint64
 	dynamicSize  uint64
 
-	// PT_GNU_EH_FRAME (.eh_frame_hdr)
+	// PT_GNU_EH_FRAME (.eh_frame_hdr) and recovered .eh_frame
 	ehFrameHdrVaddr uint64
 	ehFrameHdrSize  uint64
+	ehFrameVaddr    uint64
+	ehFrameSize     uint64
 
-	// PT_NOTE (.note.gnu.build-id)
-	noteVaddr uint64
-	noteSize  uint64
+	// PT_NOTE / PT_GNU_PROPERTY segments
+	notes []noteRegion
+
+	// PT_INTERP and PT_TLS
+	interpVaddr uint64
+	interpSize  uint64
+	tlsVaddr    uint64
+	tlsFilesz   uint64
+	tlsMemsz    uint64
+	tlsAlign    uint64
 
 	// Versioning information
 	verneedVaddr uint64
 	verneedNum   uint32
 	verneedSize  uint64
+	verdefVaddr  uint64
+	verdefNum    uint32
+	verdefSize   uint64
 	versymVaddr  uint64
 
 	// Dependencies
@@ -91,14 +103,21 @@ type ElfReader struct {
 	soname     string
 	runpath    string
 
-	// GOT information
+	// GOT and PLT information
 	gotVaddr    uint64
 	gotSize     uint64
 	pltGotVaddr uint64 // from DT_PLTGOT
 	pltGotSize  uint64 // calculated from JUMP_SLOTS
+	pltVaddr    uint64
+	pltSize     uint64
+	pltEntSize  uint64
+	hasBtiPlt   bool
+	hasPacPlt   bool
 
-	// .strtab size
-	strtabSize uint64
+	// .dynstr size and cached contents
+	strtabSize   uint64
+	strtabData   []byte
+	strtabLoaded bool
 
 	BaseAddr uint64
 }
@@ -165,11 +184,8 @@ func (r *ElfReader) ReadElfHeader() error {
 		return fmt.Errorf("unsupported ELF type: %d (expected shared object/3)", r.ElfHeader.Type)
 	}
 
-	// Normalize only after the header has passed validation so a rejected input
-	// remains an exact representation of the bytes that were read.
-	if r.BaseAddr != 0 && r.ElfHeader.Entry >= r.BaseAddr {
-		r.ElfHeader.Entry -= r.BaseAddr
-	}
+	// Entry normalization is deferred until ReadPhdrs completes so rebaseInLoad
+	// can validate it against PT_LOAD ranges.
 	r.logger.Info("ehdr valid", "class", "64-bit", "arch", "aarch64", "type", "shared object", "entry_size", r.ElfHeader.Phentsize)
 
 	return nil
@@ -180,6 +196,9 @@ func (r *ElfReader) ReadPhdrs() error {
 	phtSize := uint64(r.ElfHeader.Phnum) * uint64(r.ElfHeader.Phentsize)
 	if phtSize == 0 {
 		return fmt.Errorf("phdr read: no program headers found")
+	}
+	if r.ElfHeader.PhdrOffset < sizeofEhdr {
+		return fmt.Errorf("phdr read: invalid phdr offset 0x%x (overlaps ELF header)", r.ElfHeader.PhdrOffset)
 	}
 	if r.ElfHeader.Phnum > 1024 {
 		return fmt.Errorf("phdr read: too many headers: %d (max 1024)", r.ElfHeader.Phnum)
@@ -192,16 +211,51 @@ func (r *ElfReader) ReadPhdrs() error {
 		return err
 	}
 
+	// Pass 1: normalize Vaddrs relative to BaseAddr and find minVaddr across PT_LOADs.
+	minLoadVaddr := ^uint64(0)
+	for i := range r.Phdrs {
+		phdr := &r.Phdrs[i]
+		if r.BaseAddr != 0 && phdr.Type != PT_GNU_STACK && phdr.Vaddr >= r.BaseAddr {
+			phdr.Vaddr -= r.BaseAddr
+		}
+		if phdr.Type == PT_LOAD && phdr.Memsz > 0 && phdr.Vaddr < minLoadVaddr {
+			minLoadVaddr = phdr.Vaddr
+		}
+	}
+	if minLoadVaddr == ^uint64(0) {
+		minLoadVaddr = 0
+	}
+
+	// Pass 2: set linear-dump file offsets and extract segment metadata.
+	r.notes = nil
+	addNote := func(vaddr, size, align uint64) {
+		if size == 0 {
+			return
+		}
+		for _, existing := range r.notes {
+			if existing.vaddr == vaddr && existing.size == size {
+				return
+			}
+		}
+		if align != 8 {
+			align = 4
+		}
+		r.notes = append(r.notes, noteRegion{vaddr: vaddr, size: size, align: align})
+	}
+
 	for i := range r.Phdrs {
 		phdr := &r.Phdrs[i]
 
-		// For memory dumps (linear), ignore the p_offset from the header and use p_vaddr
+		// For linear memory dumps, file offsets match (p_vaddr - minLoadVaddr).
+		// PT_GNU_STACK and zero-sized zero-vaddr headers keep Offset = 0.
 		if r.BaseAddr != 0 {
-			if phdr.Vaddr >= r.BaseAddr {
-				phdr.Vaddr -= r.BaseAddr
+			if phdr.Type == PT_GNU_STACK || (phdr.Vaddr == 0 && phdr.Memsz == 0 && phdr.Filesz == 0) {
+				phdr.Offset = 0
+			} else if phdr.Vaddr >= minLoadVaddr {
+				phdr.Offset = phdr.Vaddr - minLoadVaddr
+			} else {
+				phdr.Offset = phdr.Vaddr
 			}
-			// Force Offset to match Vaddr for reading from linear dump
-			phdr.Offset = phdr.Vaddr
 		}
 
 		// Extract metadata from program headers
@@ -209,14 +263,21 @@ func (r *ElfReader) ReadPhdrs() error {
 		case PT_GNU_EH_FRAME:
 			r.ehFrameHdrVaddr = phdr.Vaddr
 			r.ehFrameHdrSize = phdr.Memsz
-		case PT_NOTE:
-			r.noteVaddr = phdr.Vaddr
-			r.noteSize = phdr.Memsz
+		case PT_NOTE, PT_GNU_PROPERTY:
+			addNote(phdr.Vaddr, phdr.Memsz, phdr.Align)
+		case PT_INTERP:
+			r.interpVaddr = phdr.Vaddr
+			r.interpSize = phdr.Memsz
+		case PT_TLS:
+			r.tlsVaddr = phdr.Vaddr
+			r.tlsFilesz = phdr.Filesz
+			r.tlsMemsz = phdr.Memsz
+			r.tlsAlign = phdr.Align
 		}
 
 		// Per ELF spec, p_align must be 0, 1, or a power of two. Bad values
 		// usually mean the PHT itself is corrupt — warn but proceed.
-		if a := phdr.Align; a > 1 && a&(a-1) != 0 {
+		if a := phdr.Align; a > 1 && !isPowerOfTwo(a) {
 			r.logger.Warn("phdr align", "reason", "not power of two", "index", i, "align", a)
 		}
 
@@ -231,6 +292,11 @@ func (r *ElfReader) ReadPhdrs() error {
 				"flags", phdr.Flags.String(),
 			)
 		}
+	}
+
+	// Normalize e_entry against the now-populated PT_LOAD ranges.
+	if r.ElfHeader != nil && r.ElfHeader.Entry != 0 {
+		r.ElfHeader.Entry = r.normalizeLoadedAddressValue(r.ElfHeader.Entry)
 	}
 
 	return nil
@@ -263,13 +329,8 @@ func rebaseInLoad(phdrs []Elf64_Phdr, base, val uint64) (uint64, bool) {
 // vaddrToFileOffset maps a virtual address into a file offset using PT_LOAD
 // ranges, returning (offset, true) on a hit and (0, false) on a miss.
 func (r *ElfReader) vaddrToFileOffset(vaddr uint64) (uint64, bool) {
-	for _, phdr := range r.Phdrs {
-		if phdr.Type != PT_LOAD {
-			continue
-		}
-		if vaddr >= phdr.Vaddr && vaddr < phdr.Vaddr+phdr.Memsz {
-			return phdr.Offset + (vaddr - phdr.Vaddr), true
-		}
+	if phdr, ok := findLoadSegment(r.Phdrs, vaddr, 0); ok {
+		return phdr.Offset + (vaddr - phdr.Vaddr), true
 	}
 	return 0, false
 }
@@ -347,11 +408,12 @@ func (r *ElfReader) ReadDyns() error {
 
 	for i := range r.Dyns {
 		entry := &r.Dyns[i]
-		// Keep the terminator and discard stale runtime data after it. This makes
-		// later metadata resolution and serialization use the same valid prefix.
+		// Keep the valid prefix through DT_NULL in r.Dyns so later metadata
+		// resolution ignores stale runtime entries, while preserving
+		// r.dynamicSize = dynamicPhdr.Memsz so .dynamic matches PT_DYNAMIC
+		// (writeDynamicSection zero-pads any trailing DT_NULL slots).
 		if entry.Tag == DT_NULL {
 			r.Dyns = r.Dyns[:i+1]
-			r.dynamicSize = uint64(len(r.Dyns)) * sizeofDyn
 			break
 		}
 		val := entry.Val
@@ -362,7 +424,7 @@ func (r *ElfReader) ReadDyns() error {
 		switch entry.Tag {
 		case DT_STRTAB, DT_SYMTAB, DT_REL, DT_RELA, DT_JMPREL,
 			DT_HASH, DT_GNU_HASH, DT_INIT_ARRAY, DT_FINI_ARRAY,
-			DT_PREINIT_ARRAY, DT_VERNEED, DT_VERSYM, DT_INIT, DT_FINI,
+			DT_PREINIT_ARRAY, DT_VERNEED, DT_VERDEF, DT_VERSYM, DT_INIT, DT_FINI,
 			DT_PLTGOT, DT_ANDROID_REL, DT_ANDROID_RELA, DT_RELR,
 			DT_ANDROID_RELR:
 			val = r.normalizeLoadedAddressValue(val)
@@ -448,8 +510,20 @@ func (r *ElfReader) ReadDyns() error {
 				return fmt.Errorf("DT_VERNEEDNUM:count_overflow count=%d max=%d", val, maxVerneedCount)
 			}
 			r.verneedNum = uint32(val)
+		case DT_VERDEF:
+			r.verdefVaddr = val
+		case DT_VERDEFNUM:
+			const maxVerdefCount = 65_536
+			if val > maxVerdefCount {
+				return fmt.Errorf("DT_VERDEFNUM:count_overflow count=%d max=%d", val, maxVerdefCount)
+			}
+			r.verdefNum = uint32(val)
 		case DT_VERSYM:
 			r.versymVaddr = val
+		case DT_AARCH64_BTI_PLT:
+			r.hasBtiPlt = true
+		case DT_AARCH64_PAC_PLT:
+			r.hasPacPlt = true
 		}
 
 		r.logger.Debug("dyn entry", "tag", entry.Tag.String(), "value", val)
@@ -458,47 +532,104 @@ func (r *ElfReader) ReadDyns() error {
 	return nil
 }
 
-// calculateVerneedSize walks the verneed chain to compute total section size
-func (r *ElfReader) calculateVerneedSize() uint64 {
-	offset := r.verneedVaddr
-	totalSize := uint64(0)
-
+// walkVersionChain walks a GNU symbol version table (.gnu.version_r or
+// .gnu.version_d) following primary next, aux offset, and aux next links to
+// compute the exact byte span across both GNU ld and LLD layouts.
+func (r *ElfReader) walkVersionChain(
+	name string,
+	vaddr uint64,
+	count uint32,
+	entrySize, auxSize uint64,
+	parseEntry func([]byte) (cnt uint16, aux, next uint32),
+	parseAuxNext func([]byte) uint32,
+) uint64 {
 	fileInfo, err := r.File.Stat()
 	if err != nil {
 		return 0
 	}
 	fileSize := uint64(fileInfo.Size())
 
-	for i := uint32(0); i < r.verneedNum; i++ {
-		fileOffset := r.vaddrToOffset(offset)
-		if fileOffset+sizeofVerneed > fileSize {
-			r.logger.Warn("verneed bounds", "offset", fileOffset, "file_size", fileSize)
-			break
-		}
-
-		var verneed Elf64_Verneed
-		if _, err := r.File.Seek(int64(fileOffset), io.SeekStart); err != nil {
-			break
-		}
-		if err := binary.Read(r.File, binary.LittleEndian, &verneed); err != nil {
-			break
-		}
-
-		entrySize := uint64(sizeofVerneed) + uint64(verneed.Cnt)*sizeofVernaux
-		if fileOffset+entrySize > fileSize {
-			r.logger.Warn("verneed entry_bounds", "offset", fileOffset, "size", entrySize, "file_size", fileSize)
-			break
-		}
-		totalSize += entrySize
-
-		if verneed.Next == 0 {
-			break
-		}
-		offset += uint64(verneed.Next)
+	baseFileOff, ok := r.vaddrToFileOffset(vaddr)
+	if !ok || baseFileOff >= fileSize {
+		return 0
 	}
 
-	r.logger.Debug("verneed calc", "entries", r.verneedNum, "total_size", totalSize)
-	return totalSize
+	entryBuf := make([]byte, entrySize)
+	auxBuf := make([]byte, auxSize)
+	visited := make(map[uint64]struct{}, count)
+	var maxEnd, relOff uint64
+
+	for range count {
+		if _, seen := visited[relOff]; seen {
+			break
+		}
+		visited[relOff] = struct{}{}
+
+		fileOff := baseFileOff + relOff
+		if fileOff < baseFileOff || !rangeInFile(fileOff, entrySize, fileSize) {
+			r.logger.Warn(name+" bounds", "offset", fileOff, "file_size", fileSize)
+			break
+		}
+		if _, err := r.File.ReadAt(entryBuf, int64(fileOff)); err != nil {
+			break
+		}
+		cnt, aux, next := parseEntry(entryBuf)
+		maxEnd = max(maxEnd, relOff+entrySize)
+
+		if cnt > 0 && aux != 0 {
+			auxRel := relOff + uint64(aux)
+			auxVisited := make(map[uint64]struct{}, cnt)
+			for range cnt {
+				if _, seen := auxVisited[auxRel]; seen {
+					break
+				}
+				auxVisited[auxRel] = struct{}{}
+
+				auxFileOff := baseFileOff + auxRel
+				if auxFileOff < baseFileOff || !rangeInFile(auxFileOff, auxSize, fileSize) {
+					r.logger.Warn(name+" aux_bounds", "offset", auxFileOff, "file_size", fileSize)
+					break
+				}
+				if _, err := r.File.ReadAt(auxBuf, int64(auxFileOff)); err != nil {
+					break
+				}
+				auxNext := parseAuxNext(auxBuf)
+				maxEnd = max(maxEnd, auxRel+auxSize)
+				if auxNext == 0 {
+					break
+				}
+				auxRel += uint64(auxNext)
+			}
+		}
+
+		if next == 0 {
+			break
+		}
+		relOff += uint64(next)
+	}
+
+	r.logger.Debug(name+" calc", "entries", count, "total_size", maxEnd)
+	return maxEnd
+}
+
+func (r *ElfReader) calculateVerneedSize() uint64 {
+	return r.walkVersionChain(
+		"verneed", r.verneedVaddr, r.verneedNum, sizeofVerneed, sizeofVernaux,
+		func(b []byte) (uint16, uint32, uint32) {
+			return binary.LittleEndian.Uint16(b[2:4]), binary.LittleEndian.Uint32(b[8:12]), binary.LittleEndian.Uint32(b[12:16])
+		},
+		func(b []byte) uint32 { return binary.LittleEndian.Uint32(b[12:16]) },
+	)
+}
+
+func (r *ElfReader) calculateVerdefSize() uint64 {
+	return r.walkVersionChain(
+		"verdef", r.verdefVaddr, r.verdefNum, sizeofVerdef, sizeofVerdaux,
+		func(b []byte) (uint16, uint32, uint32) {
+			return binary.LittleEndian.Uint16(b[6:8]), binary.LittleEndian.Uint32(b[12:16]), binary.LittleEndian.Uint32(b[16:20])
+		},
+		func(b []byte) uint32 { return binary.LittleEndian.Uint32(b[4:8]) },
+	)
 }
 
 // ReadRelocs reads the symbol table and all relocation tables.
@@ -552,13 +683,14 @@ func (r *ElfReader) readSymbols() error {
 		return fmt.Errorf("failed to read symbols: %w", err)
 	}
 
-	// Normalize symbol values
+	// Normalize symbol values. Undefined, common (alignment), and TLS
+	// (TLS-block-relative offset) symbols do not hold load-segment vaddrs.
 	for i := range r.Symbols {
 		sym := &r.Symbols[i]
-		// TLS symbols have st_value relative to TLS block, not vaddr — skip normalization
-		if sym.StType() != STT_TLS {
-			sym.Value = r.normalizeLoadedAddressValue(sym.Value)
+		if sym.Shndx == SHN_UNDEF || sym.Shndx == SHN_COMMON || sym.StType() == STT_TLS {
+			continue
 		}
+		sym.Value = r.normalizeLoadedAddressValue(sym.Value)
 	}
 
 	return nil
@@ -573,6 +705,14 @@ func (r *ElfReader) normalizeRelOffsets(list []Elf64_Rel) {
 func (r *ElfReader) normalizeRelaOffsets(list []Elf64_Rela) {
 	for i := range list {
 		list[i].Offset = r.normalizeLoadedAddressValue(list[i].Offset)
+		switch list[i].Type() {
+		case R_AARCH64_RELATIVE, R_AARCH64_IRELATIVE:
+			if list[i].Addend > 0 {
+				if norm, ok := r.normalizeLoadedAddress(uint64(list[i].Addend)); ok {
+					list[i].Addend = int64(norm)
+				}
+			}
+		}
 	}
 }
 
@@ -701,24 +841,30 @@ const (
 	maxSymbolCount     = 1_000_000
 )
 
-// calculateSymbolCount determines the total number of symbols using hash tables
+// calculateSymbolCount determines the total number of symbols using hash tables.
+// Tries DT_HASH first, falling back to DT_GNU_HASH if DT_HASH is absent, corrupt, or empty.
 func (r *ElfReader) calculateSymbolCount() (uint64, error) {
+	var hashErr error
 	// Try standard .hash table first
 	if r.hashVaddr != 0 {
 		fileOffset := r.vaddrToOffset(r.hashVaddr)
-		if _, err := r.File.Seek(int64(fileOffset), io.SeekStart); err != nil {
-			return 0, fmt.Errorf("hash:seek: %w", err)
+		var buf [sizeofHashHdr]byte
+		if _, err := r.File.ReadAt(buf[:], int64(fileOffset)); err != nil {
+			hashErr = fmt.Errorf("hash:read: %w", err)
+		} else {
+			nchain := binary.LittleEndian.Uint32(buf[4:8])
+			if nchain == 0 {
+				hashErr = fmt.Errorf("hash:empty_nchain")
+			} else if nchain > maxSymbolCount {
+				hashErr = fmt.Errorf("hash:symcount_overflow count=%d max=%d", nchain, maxSymbolCount)
+			} else {
+				return uint64(nchain), nil
+			}
 		}
-
-		var header HashHeader
-		if err := binary.Read(r.File, binary.LittleEndian, &header); err != nil {
-			return 0, fmt.Errorf("hash:read: %w", err)
+		if r.gnuHashVaddr == 0 {
+			return 0, hashErr
 		}
-
-		if header.Nchain > maxSymbolCount {
-			return 0, fmt.Errorf("hash:symcount_overflow count=%d max=%d", header.Nchain, maxSymbolCount)
-		}
-		return uint64(header.Nchain), nil
+		r.logger.Warn("hash fallback", "reason", hashErr.Error())
 	}
 
 	// Fall back to .gnu.hash table
@@ -726,55 +872,63 @@ func (r *ElfReader) calculateSymbolCount() (uint64, error) {
 		fileOffset := r.vaddrToOffset(r.gnuHashVaddr)
 		r.logger.Debug("gnuhash read", "vaddr", r.gnuHashVaddr, "offset", fileOffset)
 
-		if _, err := r.File.Seek(int64(fileOffset), io.SeekStart); err != nil {
-			return 0, fmt.Errorf("gnu_hash:seek: %w", err)
-		}
-
-		var header GNUHashHeader
-		if err := binary.Read(r.File, binary.LittleEndian, &header); err != nil {
+		var hdrBuf [sizeofGNUHash]byte
+		if _, err := r.File.ReadAt(hdrBuf[:], int64(fileOffset)); err != nil {
 			return 0, fmt.Errorf("gnu_hash:read: %w", err)
 		}
+		header := GNUHashHeader{
+			Nbuckets:  binary.LittleEndian.Uint32(hdrBuf[0:4]),
+			Symndx:    binary.LittleEndian.Uint32(hdrBuf[4:8]),
+			Maskwords: binary.LittleEndian.Uint32(hdrBuf[8:12]),
+			Shift2:    binary.LittleEndian.Uint32(hdrBuf[12:16]),
+		}
 
-		// Guard against corrupt headers that would allocate excessive memory
-		if header.Nbuckets > 65536 || header.Maskwords > 65536 {
+		// Guard against corrupt headers that would allocate excessive memory.
+		if header.Nbuckets > maxSymbolCount || header.Maskwords > maxSymbolCount || !isPowerOfTwo(uint64(header.Maskwords)) {
 			return 0, fmt.Errorf("gnu_hash:corrupt nbuckets=%d maskwords=%d", header.Nbuckets, header.Maskwords)
 		}
 
-		// Calculate bloom filter size
-		bloomSize := uint64(header.Maskwords) * 8
-		bucketsAddr := r.gnuHashVaddr + sizeofGNUHash + bloomSize
-		chainsAddr := bucketsAddr + uint64(header.Nbuckets)*4
-
-		// Read buckets
-		buckets := make([]uint32, header.Nbuckets)
-		if _, err := r.File.Seek(int64(r.vaddrToOffset(bucketsAddr)), io.SeekStart); err != nil {
-			return 0, fmt.Errorf("gnu_hash:buckets_seek: %w", err)
-		}
-		if err := binary.Read(r.File, binary.LittleEndian, buckets); err != nil {
-			return 0, fmt.Errorf("gnu_hash:buckets_read: %w", err)
-		}
-
-		// Scan ALL non-zero bucket chains to find the true maximum symbol index.
-		// A bucket with a lower starting index can have a longer chain that extends
-		// past the highest bucket's starting index.
-		//
-		// GNU hash semantics: chain entry k corresponds to symbol (symndx + k).
-		// Bit 0 of a chain value marks the LAST symbol of that bucket's chain, and
-		// that symbol is still a valid, counted symbol. The total symbol count is
-		// therefore (max terminal symbol index) + 1 — the terminal index is
-		// captured by the top-of-loop maxSymIdx update, so we must NOT increment
-		// currentSymIndex when the chain terminator is seen.
-		maxSymIdx := uint64(header.Symndx)
-		seenBuckets := make(map[uint32]bool)
-		seenChain := false
-
-		// Hoist the file size out of the chain walk: it is invariant across the
-		// up-to-maxSymbolChainWalk iterations, so stat'ing it per-iteration would
-		// re-syscall needlessly.
 		var fileSize uint64
 		if info, err := r.File.Stat(); err == nil {
 			fileSize = uint64(info.Size())
 		}
+
+		// Calculate bloom filter, buckets, and chains addresses.
+		bloomSize := uint64(header.Maskwords) * 8
+		bucketsAddr := r.gnuHashVaddr + sizeofGNUHash + bloomSize
+		chainsAddr := bucketsAddr + uint64(header.Nbuckets)*4
+		bucketsOff := r.vaddrToOffset(bucketsAddr)
+		bucketsBytes := uint64(header.Nbuckets) * 4
+		if fileSize != 0 && (bucketsOff > fileSize || bucketsBytes > fileSize-bucketsOff) {
+			return 0, fmt.Errorf("gnu_hash:buckets_oob offset=0x%x size=%d file_size=%d", bucketsOff, bucketsBytes, fileSize)
+		}
+
+		rawBuckets := make([]byte, bucketsBytes)
+		if _, err := r.File.ReadAt(rawBuckets, int64(bucketsOff)); err != nil {
+			return 0, fmt.Errorf("gnu_hash:buckets_read: %w", err)
+		}
+		buckets := make([]uint32, header.Nbuckets)
+		for i := range buckets {
+			buckets[i] = binary.LittleEndian.Uint32(rawBuckets[i*4:])
+		}
+
+		// Read the chain array once (bounded by remaining file size and maxSymbolChainWalk)
+		// to avoid per-symbol syscalls while still scanning every non-zero bucket defensively.
+		chainsOff := r.vaddrToOffset(chainsAddr)
+		var chainsBuf []byte
+		if fileSize != 0 && chainsOff < fileSize {
+			avail := min(fileSize-chainsOff, uint64(maxSymbolChainWalk)*4)
+			chainsBuf = make([]byte, avail)
+			n, err := r.File.ReadAt(chainsBuf, int64(chainsOff))
+			if err != nil && err != io.EOF {
+				return 0, fmt.Errorf("gnu_hash:chains_read: %w", err)
+			}
+			chainsBuf = chainsBuf[:n]
+		}
+
+		maxSymIdx := uint64(header.Symndx)
+		seenBuckets := make(map[uint32]bool)
+		seenChain := false
 
 		for _, startSymIdx := range buckets {
 			if startSymIdx == 0 || seenBuckets[startSymIdx] {
@@ -784,35 +938,19 @@ func (r *ElfReader) calculateSymbolCount() (uint64, error) {
 				return 0, fmt.Errorf("gnu_hash:bad_bucket bucket=%d symndx=%d", startSymIdx, header.Symndx)
 			}
 			seenBuckets[startSymIdx] = true
-			seenChain = true
 
 			currentSymIndex := uint64(startSymIdx)
 			for currentSymIndex < maxSymbolChainWalk {
-				// Record this symbol index before reading its chain entry. If this
-				// entry turns out to be the chain terminator, this index is the
-				// last (and still valid) symbol of the chain.
+				chainIndex := currentSymIndex - uint64(header.Symndx)
+				byteOff := chainIndex * 4
+				if byteOff+4 > uint64(len(chainsBuf)) {
+					break
+				}
+				chainVal := binary.LittleEndian.Uint32(chainsBuf[byteOff:])
+				seenChain = true
 				if currentSymIndex > maxSymIdx {
 					maxSymIdx = currentSymIndex
 				}
-				chainIndex := currentSymIndex - uint64(header.Symndx)
-				chainFileOffset := r.vaddrToOffset(chainsAddr + chainIndex*4)
-
-				// Bound check: don't read past file
-				if fileSize != 0 && chainFileOffset+4 > fileSize {
-					break
-				}
-
-				if _, err := r.File.Seek(int64(chainFileOffset), io.SeekStart); err != nil {
-					break
-				}
-				var chainVal uint32
-				if err := binary.Read(r.File, binary.LittleEndian, &chainVal); err != nil {
-					break
-				}
-
-				// Bit 0 = 1 marks end of chain. The current symbol index (already
-				// recorded above) is the terminal symbol and is counted; do not
-				// advance past it, or the result over-counts by one.
 				if (chainVal & 1) != 0 {
 					break
 				}
@@ -840,30 +978,28 @@ func (r *ElfReader) calculateSymbolCount() (uint64, error) {
 func (r *ElfReader) calculateHashSizes() {
 	if r.hashVaddr != 0 {
 		fileOffset := r.vaddrToOffset(r.hashVaddr)
-		if _, err := r.File.Seek(int64(fileOffset), io.SeekStart); err == nil {
-			var header HashHeader
-			if err := binary.Read(r.File, binary.LittleEndian, &header); err == nil {
-				// size = header + buckets (nbucket * 4) + chains (nchain * 4)
-				r.hashSize = sizeofHashHdr + uint64(header.Nbucket)*4 + uint64(header.Nchain)*4
-				r.logger.Debug("hash calc", "size", r.hashSize)
-			}
+		var buf [sizeofHashHdr]byte
+		if _, err := r.File.ReadAt(buf[:], int64(fileOffset)); err == nil {
+			nbucket := binary.LittleEndian.Uint32(buf[0:4])
+			nchain := binary.LittleEndian.Uint32(buf[4:8])
+			r.hashSize = sizeofHashHdr + uint64(nbucket)*4 + uint64(nchain)*4
+			r.logger.Debug("hash calc", "size", r.hashSize)
 		}
 	}
 
 	if r.gnuHashVaddr != 0 {
 		fileOffset := r.vaddrToOffset(r.gnuHashVaddr)
-		if _, err := r.File.Seek(int64(fileOffset), io.SeekStart); err == nil {
-			var header GNUHashHeader
-			if err := binary.Read(r.File, binary.LittleEndian, &header); err == nil {
-				// size = header + bloom filter (maskwords * 8) + buckets (nbuckets * 4) + chains
-				bloomSize := uint64(header.Maskwords) * 8
-				bucketsSize := uint64(header.Nbuckets) * 4
-				// Symbols covered by gnu.hash = total symbols - symndx.
-				if r.symCount > uint64(header.Symndx) {
-					chainsSize := (r.symCount - uint64(header.Symndx)) * 4
-					r.gnuHashSize = sizeofGNUHash + bloomSize + bucketsSize + chainsSize
-					r.logger.Debug("gnuhash calc", "size", r.gnuHashSize)
-				}
+		var buf [sizeofGNUHash]byte
+		if _, err := r.File.ReadAt(buf[:], int64(fileOffset)); err == nil {
+			nbuckets := binary.LittleEndian.Uint32(buf[0:4])
+			symndx := binary.LittleEndian.Uint32(buf[4:8])
+			maskwords := binary.LittleEndian.Uint32(buf[8:12])
+			bloomSize := uint64(maskwords) * 8
+			bucketsSize := uint64(nbuckets) * 4
+			if r.symCount >= uint64(symndx) {
+				chainsSize := (r.symCount - uint64(symndx)) * 4
+				r.gnuHashSize = sizeofGNUHash + bloomSize + bucketsSize + chainsSize
+				r.logger.Debug("gnuhash calc", "size", r.gnuHashSize)
 			}
 		}
 	}
@@ -893,496 +1029,74 @@ func (r *ElfReader) ResolveMetadata() {
 		}
 	}
 
-	// Calculate verneed size if present
+	// Calculate verneed / verdef sizes if present
 	if r.verneedVaddr != 0 && r.verneedNum > 0 {
 		r.verneedSize = r.calculateVerneedSize()
 	}
+	if r.verdefVaddr != 0 && r.verdefNum > 0 {
+		r.verdefSize = r.calculateVerdefSize()
+	}
 
-	// Calculate GOT bounds from relocations
+	// Calculate GOT / .got.plt bounds from relocations
 	r.calculateGotBounds()
-}
 
-// calculateGotBounds scans every relocation table for GLOB_DAT (which populates
-// the .got) and derives the section bounds from the lowest/highest target.
-// Android-packed binaries carry GLOB_DAT in AndroidRel/AndroidRela rather than
-// the classic REL/RELA tables, so all four are scanned.
-func (r *ElfReader) calculateGotBounds() {
-	minGot := ^uint64(0)
-	maxGotEnd := uint64(0)
-	found := false
+	// Recover authoritative .plt and .eh_frame sections
+	r.detectPltSection()
+	r.detectEhFrameSection()
 
-	consider := func(ttype uint32, offset uint64) {
-		var width uint64
-		switch RelocationType(ttype) {
-		case R_AARCH64_GLOB_DAT:
-			width = sizeofPtr
-		case R_AARCH64_TLSDESC:
-			width = 2 * sizeofPtr // two-word TLS descriptor
-		default:
-			return
-		}
-		if offset < minGot {
-			minGot = offset
-		}
-		end := offset + width
-		if end > maxGotEnd {
-			maxGotEnd = end
-		}
-		found = true
-	}
-
-	for _, t := range [][]Elf64_Rela{r.Rela, r.AndroidRela, r.JmpRela} {
-		for _, rela := range t {
-			consider(uint32(rela.Info), rela.Offset)
-		}
-	}
-	for _, t := range [][]Elf64_Rel{r.Rel, r.AndroidRel, r.JmpRel} {
-		for _, rel := range t {
-			consider(uint32(rel.Info), rel.Offset)
-		}
-	}
-
-	if found {
-		r.gotVaddr = minGot
-		r.gotSize = maxGotEnd - minGot
-		r.logger.Debug("got calc", "start", r.gotVaddr, "size", r.gotSize)
-	}
-
-	// Calculate .got.plt size if we have PLT relocs
-	if r.pltGotVaddr != 0 && r.jmprelSize > 0 && r.jmprelEntrySize > 0 {
-		// Size = one slot per PLT entry + 3 linker-reserved leading slots.
-		const pltGotReservedSlots = 3
-		count := r.jmprelSize / r.jmprelEntrySize
-		r.pltGotSize = (count + pltGotReservedSlots) * sizeofPtr
-		r.logger.Debug("gotplt calc", "start", r.pltGotVaddr, "size", r.pltGotSize)
+	// Resolve unambiguous note section names
+	for i := range r.notes {
+		r.notes[i].name = r.resolveNoteName(r.notes[i].vaddr, r.notes[i].size, r.notes[i].align)
 	}
 }
 
-// readStrtabString reads a null-terminated string from the string table at the
-// given name offset. A single ReadAt is used (rather than byte-by-byte) since
-// symbol-name reads dominate the demangle hot path.
+func (r *ElfReader) ensureStrtabLoaded() {
+	if r.strtabLoaded {
+		return
+	}
+	r.strtabLoaded = true
+	if r.strtabVaddr == 0 || r.File == nil {
+		return
+	}
+	fileOffset := r.vaddrToOffset(r.strtabVaddr)
+	fileInfo, err := r.File.Stat()
+	if err != nil {
+		r.logger.Warn("strtab read", "reason", "stat failed", "error", err)
+		return
+	}
+	fileSize := uint64(fileInfo.Size())
+	if fileOffset >= fileSize {
+		r.logger.Warn("strtab read", "reason", "offset out of bounds", "offset", fileOffset, "file_size", fileSize)
+		return
+	}
+	size := r.strtabSize
+	if size == 0 {
+		size = min(fileSize-fileOffset, 1<<20)
+	} else if size > fileSize-fileOffset {
+		size = fileSize - fileOffset
+	}
+	buf := make([]byte, size)
+	n, err := r.File.ReadAt(buf, int64(fileOffset))
+	if err != nil && err != io.EOF {
+		r.logger.Warn("strtab read", "reason", "read failed", "offset", fileOffset, "error", err)
+		return
+	}
+	r.strtabData = buf[:n]
+}
+
+// readStrtabString reads a null-terminated string from the cached .dynstr
+// table at nameOffset.
 func (r *ElfReader) readStrtabString(nameOffset uint32) string {
 	if nameOffset == 0 || r.strtabVaddr == 0 {
 		return ""
 	}
-
-	fileOffset := r.vaddrToOffset(r.strtabVaddr + uint64(nameOffset))
-
-	fileInfo, err := r.File.Stat()
-	if err != nil {
-		r.logger.Warn("strtab read", "reason", "stat failed", "error", err)
+	r.ensureStrtabLoaded()
+	if uint64(nameOffset) >= uint64(len(r.strtabData)) {
 		return ""
 	}
-
-	fileSize := uint64(fileInfo.Size())
-	if fileOffset >= fileSize {
-		r.logger.Warn("strtab read", "reason", "offset out of bounds", "offset", fileOffset, "file_size", fileSize)
-		return ""
+	tail := r.strtabData[nameOffset:]
+	if i := bytes.IndexByte(tail, 0); i >= 0 {
+		tail = tail[:i]
 	}
-
-	// Bound the read to strtabSize (or 1 MiB when DT_STRSZ is absent) to guard
-	// against missing NULs in corrupted strtab data. Obfuscated payloads with
-	// large merged strtabs can legitimately exceed 64 KiB.
-	maxLen := r.strtabSize
-	if maxLen == 0 || maxLen > 1<<20 {
-		maxLen = 1 << 20
-	}
-	remaining := fileSize - fileOffset
-	if maxLen > remaining {
-		maxLen = remaining
-	}
-
-	buf := make([]byte, maxLen)
-	n, err := r.File.ReadAt(buf, int64(fileOffset))
-	if err != nil && err != io.EOF {
-		r.logger.Warn("strtab read", "reason", "read failed", "offset", fileOffset, "error", err)
-		return ""
-	}
-	buf = buf[:n]
-	if i := bytes.IndexByte(buf, 0); i >= 0 {
-		buf = buf[:i]
-	}
-	return string(buf)
-}
-
-const (
-	packedRelocMaxDecoded = 10_000_000
-
-	packedGroupedByInfo        int64 = 1 // RELOCATION_GROUPED_BY_INFO_FLAG
-	packedGroupedByOffsetDelta int64 = 2 // RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
-	packedGroupedByAddend      int64 = 4 // RELOCATION_GROUPED_BY_ADDEND_FLAG
-	packedGroupHasAddend       int64 = 8 // RELOCATION_GROUP_HAS_ADDEND_FLAG
-	packedGroupFlagMask              = packedGroupedByInfo | packedGroupedByOffsetDelta | packedGroupedByAddend | packedGroupHasAddend
-)
-
-func validatePackedGroupFlags(name string, flags int64) error {
-	if flags < 0 || flags&^packedGroupFlagMask != 0 {
-		return fmt.Errorf("%s:bad_group_flags flags=0x%x", name, flags)
-	}
-	return nil
-}
-
-func checkedInt64Add(name string, a int64, b int64) (int64, error) {
-	const maxInt64 = int64(^uint64(0) >> 1)
-	const minInt64 = -maxInt64 - 1
-	if (b > 0 && a > maxInt64-b) || (b < 0 && a < minInt64-b) {
-		return 0, fmt.Errorf("%s:overflow lhs=%d rhs=%d", name, a, b)
-	}
-	return a + b, nil
-}
-
-// slebCursor reads a sequence of SLEB128 values from a packed relocation blob,
-// tracking position and producing consistent bad_sleb errors.
-type slebCursor struct {
-	buf  []byte
-	pos  int
-	name string
-}
-
-func (c *slebCursor) read(field string) (int64, error) {
-	v, n, ok := decodeSLEB128Checked(c.buf[c.pos:])
-	if !ok {
-		return 0, fmt.Errorf("%s:%s:bad_sleb pos=%d remaining=%d", c.name, field, c.pos, len(c.buf)-c.pos)
-	}
-	c.pos += n
-	return v, nil
-}
-
-// decodePackedRela decodes APS2/APA1 packed relocations (DT_ANDROID_RELA) into Elf64_Rela entries.
-// APS2 matches bionic's packed_reloc_iterator: offsets and RELA addends are cumulative state.
-func (r *ElfReader) decodePackedRela(fileOffset uint64, size uint64) ([]Elf64_Rela, error) {
-	buf, err := r.readBoundedBlob(fileOffset, size, "android_rela")
-	if err != nil {
-		return nil, err
-	}
-	if len(buf) < 4 {
-		return nil, fmt.Errorf("android_rela:too_short size=%d", len(buf))
-	}
-	magic := string(buf[:4])
-	if magic != "APS2" && magic != "APA1" {
-		return nil, fmt.Errorf("android_rela:bad_magic got=%q", magic)
-	}
-
-	if magic == "APA1" {
-		return r.decodeAPA1Rela(buf)
-	}
-
-	var result []Elf64_Rela
-	err = r.decodeAPS2Groups(buf, "android_rela", true, func(offset, info uint64, addend int64) error {
-		result = append(result, Elf64_Rela{Offset: offset, Info: info, Addend: addend})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// decodeAPA1Rela decodes the APA1 (offset-delta / addend-delta pair) RELA stream.
-func (r *ElfReader) decodeAPA1Rela(buf []byte) ([]Elf64_Rela, error) {
-	c := &slebCursor{buf: buf, pos: 4, name: "android_rela"}
-	pairs, err := c.read("pairs")
-	if err != nil {
-		return nil, err
-	}
-	if pairs < 0 || pairs > packedRelocMaxDecoded {
-		return nil, fmt.Errorf("android_rela:bad_pairs pairs=%d", pairs)
-	}
-	var result []Elf64_Rela
-	var offset, addend int64
-	for range pairs {
-		odelta, err := c.read("offset_delta")
-		if err != nil {
-			return nil, err
-		}
-		adelta, err := c.read("addend_delta")
-		if err != nil {
-			return nil, err
-		}
-		if offset, err = checkedInt64Add("android_rela:offset", offset, odelta); err != nil {
-			return nil, err
-		}
-		if addend, err = checkedInt64Add("android_rela:addend", addend, adelta); err != nil {
-			return nil, err
-		}
-		normOffset, err := r.normalizePackedRelocOffset(offset, "android_rela")
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, Elf64_Rela{Offset: normOffset, Info: uint64(R_AARCH64_RELATIVE), Addend: addend})
-	}
-	return result, nil
-}
-
-// decodePackedRel decodes APS2/APR1 packed relocations (DT_ANDROID_REL) into Elf64_Rel entries.
-func (r *ElfReader) decodePackedRel(fileOffset uint64, size uint64) ([]Elf64_Rel, error) {
-	buf, err := r.readBoundedBlob(fileOffset, size, "android_rel")
-	if err != nil {
-		return nil, err
-	}
-	if len(buf) < 4 {
-		return nil, fmt.Errorf("android_rel:too_short size=%d", len(buf))
-	}
-	magic := string(buf[:4])
-	if magic != "APS2" && magic != "APR1" {
-		return nil, fmt.Errorf("android_rel:bad_magic got=%q", magic)
-	}
-
-	if magic == "APR1" {
-		return r.decodeAPR1Rel(buf)
-	}
-
-	var result []Elf64_Rel
-	err = r.decodeAPS2Groups(buf, "android_rel", false, func(offset, info uint64, _ int64) error {
-		result = append(result, Elf64_Rel{Offset: offset, Info: info})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// decodeAPR1Rel decodes the APR1 (run-length count / delta pair) REL stream.
-func (r *ElfReader) decodeAPR1Rel(buf []byte) ([]Elf64_Rel, error) {
-	c := &slebCursor{buf: buf, pos: 4, name: "android_rel"}
-	pairs, err := c.read("pairs")
-	if err != nil {
-		return nil, err
-	}
-	if pairs < 0 || pairs > packedRelocMaxDecoded {
-		return nil, fmt.Errorf("android_rel:bad_pairs pairs=%d", pairs)
-	}
-	addr, err := c.read("initial_offset")
-	if err != nil {
-		return nil, err
-	}
-
-	var result []Elf64_Rel
-	appendRel := func(offset int64) error {
-		normOffset, err := r.normalizePackedRelocOffset(offset, "android_rel")
-		if err != nil {
-			return err
-		}
-		result = append(result, Elf64_Rel{Offset: normOffset, Info: uint64(R_AARCH64_RELATIVE)})
-		return nil
-	}
-	if err := appendRel(addr); err != nil {
-		return nil, err
-	}
-	for range pairs {
-		count, err := c.read("pair_count")
-		if err != nil {
-			return nil, err
-		}
-		delta, err := c.read("pair_delta")
-		if err != nil {
-			return nil, err
-		}
-		if count < 0 || count > packedRelocMaxDecoded || int64(len(result))+count > packedRelocMaxDecoded {
-			return nil, fmt.Errorf("android_rel:bad_pair_count count=%d", count)
-		}
-		for range count {
-			if addr, err = checkedInt64Add("android_rel:offset", addr, delta); err != nil {
-				return nil, err
-			}
-			if err := appendRel(addr); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return result, nil
-}
-
-// decodeAPS2Groups decodes the APS2 grouped relocation stream shared by the REL
-// and RELA packed decoders. When allowAddend is false any addend group flag is
-// rejected (REL relocations carry no addend). Each decoded entry is passed to
-// emit with its offset already normalized to a module-relative vaddr.
-func (r *ElfReader) decodeAPS2Groups(buf []byte, name string, allowAddend bool, emit func(offset, info uint64, addend int64) error) error {
-	c := &slebCursor{buf: buf, pos: 4, name: name}
-
-	relocCount, err := c.read("reloc_count")
-	if err != nil {
-		return err
-	}
-	if relocCount < 0 || relocCount > packedRelocMaxDecoded {
-		return fmt.Errorf("%s:bad_count count=%d", name, relocCount)
-	}
-	offset, err := c.read("initial_offset")
-	if err != nil {
-		return err
-	}
-	var addend int64
-	var emitted int64
-
-	for emitted < relocCount {
-		groupSize, err := c.read("group_size")
-		if err != nil {
-			return err
-		}
-		groupFlags, err := c.read("group_flags")
-		if err != nil {
-			return err
-		}
-		if err := validatePackedGroupFlags(name, groupFlags); err != nil {
-			return err
-		}
-		if groupSize <= 0 {
-			return fmt.Errorf("%s:bad_group_size size=%d", name, groupSize)
-		}
-		if groupSize > relocCount-emitted {
-			return fmt.Errorf("%s:group_overflow size=%d remaining=%d", name, groupSize, relocCount-emitted)
-		}
-		if !allowAddend && (groupFlags&(packedGroupedByAddend|packedGroupHasAddend)) != 0 {
-			return fmt.Errorf("%s:unexpected_addend flags=0x%x", name, groupFlags)
-		}
-
-		var groupOffsetDelta int64
-		if (groupFlags & packedGroupedByOffsetDelta) != 0 {
-			if groupOffsetDelta, err = c.read("group_offset_delta"); err != nil {
-				return err
-			}
-		}
-
-		var groupInfo int64
-		if (groupFlags & packedGroupedByInfo) != 0 {
-			if groupInfo, err = c.read("group_info"); err != nil {
-				return err
-			}
-			if groupInfo < 0 {
-				return fmt.Errorf("%s:bad_group_info info=%d", name, groupInfo)
-			}
-		}
-
-		entriesHaveAddends := allowAddend && (groupFlags&packedGroupHasAddend) != 0
-		entriesShareAddend := allowAddend && (groupFlags&packedGroupedByAddend) != 0
-		if entriesShareAddend && !entriesHaveAddends {
-			return fmt.Errorf("%s:grouped_addend_without_addend flags=0x%x", name, groupFlags)
-		}
-		if entriesHaveAddends && entriesShareAddend {
-			groupAddendDelta, err := c.read("group_addend_delta")
-			if err != nil {
-				return err
-			}
-			if addend, err = checkedInt64Add(name+":addend", addend, groupAddendDelta); err != nil {
-				return err
-			}
-		} else if !entriesHaveAddends {
-			addend = 0
-		}
-
-		for range groupSize {
-			if (groupFlags & packedGroupedByOffsetDelta) != 0 {
-				if offset, err = checkedInt64Add(name+":offset", offset, groupOffsetDelta); err != nil {
-					return err
-				}
-			} else {
-				entryOffsetDelta, err := c.read("entry_offset_delta")
-				if err != nil {
-					return err
-				}
-				if offset, err = checkedInt64Add(name+":offset", offset, entryOffsetDelta); err != nil {
-					return err
-				}
-			}
-
-			entryInfo := groupInfo
-			if (groupFlags & packedGroupedByInfo) == 0 {
-				if entryInfo, err = c.read("entry_info"); err != nil {
-					return err
-				}
-				if entryInfo < 0 {
-					return fmt.Errorf("%s:bad_entry_info info=%d", name, entryInfo)
-				}
-			}
-
-			if entriesHaveAddends && !entriesShareAddend {
-				addendDelta, err := c.read("entry_addend_delta")
-				if err != nil {
-					return err
-				}
-				if addend, err = checkedInt64Add(name+":addend", addend, addendDelta); err != nil {
-					return err
-				}
-			}
-
-			normOffset, err := r.normalizePackedRelocOffset(offset, name)
-			if err != nil {
-				return err
-			}
-			if err := emit(normOffset, uint64(entryInfo), addend); err != nil {
-				return err
-			}
-			emitted++
-		}
-	}
-
-	return nil
-}
-
-func (r *ElfReader) normalizePackedRelocOffset(offset int64, name string) (uint64, error) {
-	if offset < 0 {
-		return 0, fmt.Errorf("%s:negative_offset offset=%d", name, offset)
-	}
-	u := uint64(offset)
-	if normalized, ok := r.normalizeLoadedAddress(u); ok {
-		u = normalized
-		switch name {
-		case "android_rel":
-			r.androidRelDirty = true
-		case "android_rela":
-			r.androidRelaDirty = true
-		}
-	}
-	return u, nil
-}
-
-// DecodeSLEB128 decodes a signed LEB128 value from buf, returning the value and bytes consumed.
-// Bails after 10 bytes (the max needed to encode an int64) to avoid spinning on corrupt input.
-func DecodeSLEB128(buf []byte) (int64, int) {
-	v, n, _ := decodeSLEB128Checked(buf)
-	return v, n
-}
-
-func decodeSLEB128Checked(buf []byte) (int64, int, bool) {
-	const maxBytes = 10
-	var result int64
-	var shift uint
-	limit := min(len(buf), maxBytes)
-	for i := range limit {
-		b := buf[i]
-		if shift < 64 {
-			result |= int64(b&0x7f) << shift
-		}
-		shift += 7
-		if b&0x80 == 0 {
-			if shift < 64 && (b&0x40) != 0 {
-				result |= -(1 << shift)
-			}
-			return result, i + 1, true
-		}
-	}
-	return result, limit, false
-}
-
-// readBoundedBlob reads exactly `size` bytes at `fileOffset`.
-func (r *ElfReader) readBoundedBlob(fileOffset uint64, size uint64, name string) ([]byte, error) {
-	if size == 0 {
-		return nil, fmt.Errorf("%s:zero_size", name)
-	}
-	if info, err := r.File.Stat(); err == nil {
-		fileSize := uint64(info.Size())
-		if fileOffset >= fileSize {
-			return nil, fmt.Errorf("%s:offset_past_eof offset=0x%x file_size=0x%x", name, fileOffset, fileSize)
-		}
-		remaining := fileSize - fileOffset
-		if size > remaining {
-			return nil, fmt.Errorf("%s:truncated_blob requested=%d remaining=%d", name, size, remaining)
-		}
-	}
-	buf := make([]byte, size)
-	if _, err := r.File.ReadAt(buf, int64(fileOffset)); err != nil {
-		return nil, fmt.Errorf("%s:read_raw: %w", name, err)
-	}
-	return buf, nil
+	return string(tail)
 }

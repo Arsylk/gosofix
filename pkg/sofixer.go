@@ -7,6 +7,7 @@
 package sofixer
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -108,6 +109,9 @@ func FixELFHeaders(filePath string, baseAddr uint64, outputPath string, verbosit
 	if same {
 		return nil, fmt.Errorf("input and output refer to the same file")
 	}
+	if outInfo, err := os.Stat(outputPath); err == nil && outInfo.IsDir() {
+		return nil, fmt.Errorf("output path %q is a directory", outputPath)
+	}
 
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -151,7 +155,7 @@ func FixELFHeaders(filePath string, baseAddr uint64, outputPath string, verbosit
 		return nil, fmt.Errorf("failed to close output: %w", err)
 	}
 
-	issues := CheckFixedElf(lg, tempPath, baseAddr)
+	issues := checkFixedElfWithLabel(lg, tempPath, outputPath, baseAddr)
 	if err := os.Rename(tempPath, outputPath); err != nil {
 		return nil, fmt.Errorf("failed to install output: %w", err)
 	}
@@ -191,30 +195,123 @@ func readArray[T any](file *os.File, offset uint64, count uint64, name string) (
 	}
 
 	var zero T
-	elemSize := uint64(binary.Size(zero))
-	if elemSize == 0 {
+	sz := binary.Size(zero)
+	if sz <= 0 {
 		return nil, fmt.Errorf("readArray %s: cannot determine element size", name)
 	}
+	elemSize := uint64(sz)
 
-	if info, err := file.Stat(); err == nil {
-		fileSize := uint64(info.Size())
-		if offset >= fileSize {
-			return nil, fmt.Errorf("readArray %s: offset 0x%x past file size 0x%x", name, offset, fileSize)
-		}
-		maxCount := (fileSize - offset) / elemSize
-		if count > maxCount {
-			return nil, fmt.Errorf("readArray %s: truncated table requested=%d max=%d elem_size=%d", name, count, maxCount, elemSize)
-		}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("readArray %s: stat failed: %w", name, err)
+	}
+	fileSize := uint64(info.Size())
+	if offset >= fileSize {
+		return nil, fmt.Errorf("readArray %s: offset 0x%x past file size 0x%x", name, offset, fileSize)
+	}
+	maxCount := (fileSize - offset) / elemSize
+	if count > maxCount {
+		return nil, fmt.Errorf("readArray %s: truncated table requested=%d max=%d elem_size=%d", name, count, maxCount, elemSize)
 	}
 
-	if _, err := file.Seek(int64(offset), io.SeekStart); err != nil {
-		return nil, fmt.Errorf("failed to seek to %s at 0x%x: %w", name, offset, err)
-	}
-
-	array := make([]T, count)
-	if err := binary.Read(file, binary.LittleEndian, array); err != nil {
+	raw := make([]byte, count*elemSize)
+	if n, err := file.ReadAt(raw, int64(offset)); (err != nil && err != io.EOF) || uint64(n) != uint64(len(raw)) {
 		return nil, fmt.Errorf("failed to read %s at 0x%x count=%d: %w", name, offset, count, err)
 	}
 
+	// Fast paths for hot ELF table types avoid per-field reflection in binary.Read.
+	array := make([]T, count)
+	switch dst := any(array).(type) {
+	case []Elf64_Rela:
+		for i := range dst {
+			o := i * sizeofRela
+			dst[i] = Elf64_Rela{
+				Offset: binary.LittleEndian.Uint64(raw[o:]),
+				Info:   binary.LittleEndian.Uint64(raw[o+8:]),
+				Addend: int64(binary.LittleEndian.Uint64(raw[o+16:])),
+			}
+		}
+		return array, nil
+	case []Elf64_Rel:
+		for i := range dst {
+			o := i * sizeofRel
+			dst[i] = Elf64_Rel{
+				Offset: binary.LittleEndian.Uint64(raw[o:]),
+				Info:   binary.LittleEndian.Uint64(raw[o+8:]),
+			}
+		}
+		return array, nil
+	case []Elf64_Sym:
+		for i := range dst {
+			o := i * sizeofSym
+			dst[i] = Elf64_Sym{
+				Name:  binary.LittleEndian.Uint32(raw[o:]),
+				Info:  raw[o+4],
+				Other: raw[o+5],
+				Shndx: binary.LittleEndian.Uint16(raw[o+6:]),
+				Value: binary.LittleEndian.Uint64(raw[o+8:]),
+				Size:  binary.LittleEndian.Uint64(raw[o+16:]),
+			}
+		}
+		return array, nil
+	case []Elf64_Dyn:
+		for i := range dst {
+			o := i * sizeofDyn
+			dst[i] = Elf64_Dyn{
+				Tag: DT_Tag(binary.LittleEndian.Uint64(raw[o:])),
+				Val: binary.LittleEndian.Uint64(raw[o+8:]),
+			}
+		}
+		return array, nil
+	case []uint64:
+		for i := range dst {
+			dst[i] = binary.LittleEndian.Uint64(raw[i*8:])
+		}
+		return array, nil
+	}
+
+	if err := binary.Read(bytes.NewReader(raw), binary.LittleEndian, array); err != nil {
+		return nil, fmt.Errorf("failed to decode %s at 0x%x count=%d: %w", name, offset, count, err)
+	}
 	return array, nil
+}
+
+// isPowerOfTwo reports whether v is a non-zero power of two.
+func isPowerOfTwo(v uint64) bool {
+	return v != 0 && (v&(v-1)) == 0
+}
+
+// rangeInFile reports whether [off, off+size) lies within [0, fileSize] and
+// stays safely within positive int64 offsets for ReadAt/Seek.
+func rangeInFile(off, size, fileSize uint64) bool {
+	if off > fileSize || size > fileSize-off {
+		return false
+	}
+	return off+size <= uint64(1<<62)
+}
+
+// findLoadSegment returns the PT_LOAD segment containing [addr, addr+size).
+// When size == 0, it checks point containment addr in [Vaddr, Vaddr+Memsz).
+func findLoadSegment(phdrs []Elf64_Phdr, addr, size uint64) (*Elf64_Phdr, bool) {
+	if size > 0 && addr+size < addr {
+		return nil, false
+	}
+	for i := range phdrs {
+		p := &phdrs[i]
+		if p.Type != PT_LOAD || p.Memsz == 0 {
+			continue
+		}
+		segEnd := p.Vaddr + p.Memsz
+		if segEnd < p.Vaddr {
+			continue
+		}
+		if size == 0 {
+			if addr >= p.Vaddr && addr < segEnd {
+				return p, true
+			}
+		} else if addr >= p.Vaddr && addr+size <= segEnd {
+			return p, true
+		}
+	}
+	return nil, false
 }

@@ -96,6 +96,13 @@ const (
 	SHF_ALLOC     = 0x2
 	SHF_EXECINSTR = 0x4
 	SHF_INFO_LINK = 0x40
+	SHF_TLS       = 0x400
+
+	// Special section header indices (gABI Table 4-7).
+	SHN_UNDEF     uint16 = 0
+	SHN_LORESERVE uint16 = 0xff00
+	SHN_ABS       uint16 = 0xfff1
+	SHN_COMMON    uint16 = 0xfff2
 
 	// On-disk sizes of the ELF64 structures we read/write.
 	sizeofEhdr    = 64
@@ -107,6 +114,8 @@ const (
 	sizeofRela    = 24
 	sizeofVerneed = 16 // GNU version-need entry
 	sizeofVernaux = 16 // GNU version-need auxiliary entry
+	sizeofVerdef  = 20 // GNU version-def entry
+	sizeofVerdaux = 8  // GNU version-def auxiliary entry
 	sizeofHashHdr = 8  // Nbucket + Nchain
 	sizeofGNUHash = 16 // Nbuckets + Symndx + Maskwords + Shift2
 	sizeofPtr     = 8  // AArch64 pointer / GOT slot / RELR entry / array-entry width
@@ -132,6 +141,7 @@ const (
 	PT_GNU_EH_FRAME PT_Type = 0x6474e550
 	PT_GNU_STACK    PT_Type = 0x6474e551
 	PT_GNU_RELRO    PT_Type = 0x6474e552
+	PT_GNU_PROPERTY PT_Type = 0x6474e553
 )
 
 // PF_Flags is an ELF program-header permission bitmask (p_flags).
@@ -186,6 +196,7 @@ const (
 	SHT_FINI_ARRAY    SHT_Type = 15
 	SHT_PREINIT_ARRAY SHT_Type = 16
 	SHT_GNU_HASH      SHT_Type = 0x6ffffff6
+	SHT_GNU_VERDEF    SHT_Type = 0x6ffffffd
 	SHT_GNU_VERNEED   SHT_Type = 0x6ffffffe
 	SHT_GNU_VERSYM    SHT_Type = 0x6fffffff
 	SHT_ANDROID_REL   SHT_Type = 0x60000001
@@ -233,8 +244,12 @@ const (
 	DT_RELACOUNT       DT_Tag = 0x6ffffff9
 	DT_RELCOUNT        DT_Tag = 0x6ffffffa
 	DT_FLAGS_1         DT_Tag = 0x6ffffffb
+	DT_VERDEF          DT_Tag = 0x6ffffffc
+	DT_VERDEFNUM       DT_Tag = 0x6ffffffd
 	DT_VERNEED         DT_Tag = 0x6ffffffe
 	DT_VERNEEDNUM      DT_Tag = 0x6fffffff
+	DT_AARCH64_BTI_PLT DT_Tag = 0x70000001
+	DT_AARCH64_PAC_PLT DT_Tag = 0x70000003
 	DT_ANDROID_REL     DT_Tag = 0x6000000f
 	DT_ANDROID_RELSZ   DT_Tag = 0x60000010
 	DT_ANDROID_RELA    DT_Tag = 0x60000011
@@ -254,15 +269,39 @@ const (
 	DT_ANDROID_RELRCOUNT DT_Tag = 0x6fffe005
 )
 
-// Elf64_Verneed represents GNU symbol version requirements. We walk the chain
-// in calculateVerneedSize but don't parse the Vernaux entries — only Verneed
-// is needed to compute the section size.
+// Elf64_Verneed represents a GNU symbol version requirement entry.
 type Elf64_Verneed struct {
 	Version uint16
 	Cnt     uint16
 	File    uint32
 	Aux     uint32
 	Next    uint32
+}
+
+// Elf64_Vernaux represents an auxiliary GNU symbol version requirement entry.
+type Elf64_Vernaux struct {
+	Hash  uint32
+	Flags uint16
+	Other uint16
+	Name  uint32
+	Next  uint32
+}
+
+// Elf64_Verdef represents a GNU symbol version definition entry.
+type Elf64_Verdef struct {
+	Version uint16
+	Flags   uint16
+	Ndx     uint16
+	Cnt     uint16
+	Hash    uint32
+	Aux     uint32
+	Next    uint32
+}
+
+// Elf64_Verdaux represents an auxiliary GNU symbol version definition entry.
+type Elf64_Verdaux struct {
+	Name uint32
+	Next uint32
 }
 
 // String returns the symbolic name of the segment type.
@@ -286,6 +325,8 @@ func (p PT_Type) String() string {
 		return "PT_GNU_STACK"
 	case PT_GNU_RELRO:
 		return "PT_GNU_RELRO"
+	case PT_GNU_PROPERTY:
+		return "PT_GNU_PROPERTY"
 	default:
 		// Handle unknown or vendor-specific types
 		return fmt.Sprintf("UNKNOWN_PT_TYPE(0x%x)", uint32(p))
@@ -325,6 +366,8 @@ func (t SHT_Type) String() string {
 		return "SHT_PREINIT_ARRAY"
 	case SHT_GNU_HASH:
 		return "SHT_GNU_HASH"
+	case SHT_GNU_VERDEF:
+		return "SHT_GNU_VERDEF"
 	case SHT_GNU_VERNEED:
 		return "SHT_GNU_VERNEED"
 	case SHT_GNU_VERSYM:
@@ -399,10 +442,18 @@ func (t DT_Tag) String() string {
 		return "DT_VERSYM"
 	case DT_FLAGS_1:
 		return "DT_FLAGS_1"
+	case DT_VERDEF:
+		return "DT_VERDEF"
+	case DT_VERDEFNUM:
+		return "DT_VERDEFNUM"
 	case DT_VERNEED:
 		return "DT_VERNEED"
 	case DT_VERNEEDNUM:
 		return "DT_VERNEEDNUM"
+	case DT_AARCH64_BTI_PLT:
+		return "DT_AARCH64_BTI_PLT"
+	case DT_AARCH64_PAC_PLT:
+		return "DT_AARCH64_PAC_PLT"
 	case DT_RELACOUNT:
 		return "DT_RELACOUNT"
 	case DT_RELCOUNT:
@@ -459,6 +510,13 @@ const (
 	R_AARCH64_TLSDESC    RelocationType = 0x407 // 1031
 	R_AARCH64_IRELATIVE  RelocationType = 0x408 // 1032
 
+	// ARMv8.3-A PAuth ABI dynamic relocations (ARM IHI 0056F)
+	R_AARCH64_AUTH_ABS64     RelocationType = 0x244 // 580
+	R_AARCH64_AUTH_RELATIVE  RelocationType = 0x411 // 1041
+	R_AARCH64_AUTH_GLOB_DAT  RelocationType = 0x412 // 1042
+	R_AARCH64_AUTH_TLSDESC   RelocationType = 0x413 // 1043
+	R_AARCH64_AUTH_IRELATIVE RelocationType = 0x414 // 1044
+
 	// Other commonly used code-related relocations
 	R_AARCH64_ADR_PREL_PG_HI21 RelocationType = 0x113 // 275
 	R_AARCH64_ADD_ABS_LO12_NC  RelocationType = 0x114 // 276
@@ -501,6 +559,16 @@ func (r RelocationType) String() string {
 		return "R_AARCH64_TLSDESC"
 	case R_AARCH64_IRELATIVE:
 		return "R_AARCH64_IRELATIVE"
+	case R_AARCH64_AUTH_ABS64:
+		return "R_AARCH64_AUTH_ABS64"
+	case R_AARCH64_AUTH_RELATIVE:
+		return "R_AARCH64_AUTH_RELATIVE"
+	case R_AARCH64_AUTH_GLOB_DAT:
+		return "R_AARCH64_AUTH_GLOB_DAT"
+	case R_AARCH64_AUTH_TLSDESC:
+		return "R_AARCH64_AUTH_TLSDESC"
+	case R_AARCH64_AUTH_IRELATIVE:
+		return "R_AARCH64_AUTH_IRELATIVE"
 	default:
 		// Default case for unknown relocation types
 		return fmt.Sprintf("UNKNOWN_RELOC_TYPE(%d)", r)
@@ -535,13 +603,14 @@ func (b SymbolBinding) String() string {
 type SymbolType uint8
 
 const (
-	STT_NOTYPE  SymbolType = 0
-	STT_OBJECT  SymbolType = 1
-	STT_FUNC    SymbolType = 2
-	STT_SECTION SymbolType = 3
-	STT_FILE    SymbolType = 4
-	STT_COMMON  SymbolType = 5
-	STT_TLS     SymbolType = 6
+	STT_NOTYPE    SymbolType = 0
+	STT_OBJECT    SymbolType = 1
+	STT_FUNC      SymbolType = 2
+	STT_SECTION   SymbolType = 3
+	STT_FILE      SymbolType = 4
+	STT_COMMON    SymbolType = 5
+	STT_TLS       SymbolType = 6
+	STT_GNU_IFUNC SymbolType = 10
 )
 
 // String returns the symbolic name of the symbol type.
@@ -561,6 +630,8 @@ func (t SymbolType) String() string {
 		return "STT_COMMON"
 	case STT_TLS:
 		return "STT_TLS"
+	case STT_GNU_IFUNC:
+		return "STT_GNU_IFUNC"
 	default:
 		return fmt.Sprintf("STT_UNKNOWN(%d)", t)
 	}

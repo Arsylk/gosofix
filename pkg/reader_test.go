@@ -238,8 +238,28 @@ func TestReadDynsTruncatesAtNull(t *testing.T) {
 	if len(r.Dyns) != 2 || r.Dyns[1].Tag != DT_NULL {
 		t.Fatalf("dynamic entries = %v, want valid prefix through DT_NULL", r.Dyns)
 	}
-	if r.dynamicSize != 2*sizeofDyn {
-		t.Fatalf("dynamic size = %d, want %d", r.dynamicSize, 2*sizeofDyn)
+	// .dynamic section size stays equal to PT_DYNAMIC.Memsz so no size mismatch
+	// or spurious gap section is introduced; trailing bytes are zero-padded on write.
+	if r.dynamicSize != uint64(blob.Len()) {
+		t.Fatalf("dynamic size = %d, want %d", r.dynamicSize, blob.Len())
+	}
+
+	// Verify writeDynamicSection zeroes stale trailing entries past DT_NULL.
+	buf := make([]byte, 0x200)
+	copy(buf[0x100:], blob.Bytes())
+	reb := testRebuilderWithBytes(t, buf)
+	reb.Phdrs = []Elf64_Phdr{{Type: PT_LOAD, Offset: 0, Vaddr: 0, Filesz: 0x200, Memsz: 0x200}}
+	reb.dynamicVaddr = 0x100
+	reb.dynamicSize = r.dynamicSize
+	reb.Dyns = r.Dyns
+	if err := reb.writeDynamicSection(); err != nil {
+		t.Fatal(err)
+	}
+	if got := reb.readUint64OutAt(0x100 + 2*sizeofDyn); got != 0 {
+		t.Fatalf("trailing dynamic tag after DT_NULL = 0x%x, want 0", got)
+	}
+	if got := reb.readUint64OutAt(0x100 + 2*sizeofDyn + 8); got != 0 {
+		t.Fatalf("trailing dynamic val after DT_NULL = 0x%x, want 0", got)
 	}
 }
 
@@ -866,5 +886,251 @@ func TestNormalizePointerArraySkipsOutOfLoadSlots(t *testing.T) {
 	}
 	if got := r.readUint64OutAt(0xF8); got != 0x48 {
 		t.Fatalf("slot[1] = 0x%x, want 0x48 (normalized)", got)
+	}
+}
+
+func TestWriteSectionHeadersSpecCompliance(t *testing.T) {
+	r := testRebuilderWithBytes(t, make([]byte, 0x400))
+	r.ElfHeader = &Elf64_Ehdr{PhdrOffset: sizeofEhdr, Phentsize: sizeofPhdr, Phnum: 1}
+	r.Phdrs = []Elf64_Phdr{{Type: PT_LOAD, Flags: PF_R, Vaddr: 0, Offset: 0, Filesz: 0x400, Memsz: 0x400}}
+	r.strtabVaddr = 0x100
+	r.strtabSize = 0x20
+	r.jmprelVaddr = 0x120
+	r.jmprelSize = sizeofRela
+	r.jmprelEntrySize = sizeofRela
+	r.ehFrameHdrVaddr = 0x140
+	r.ehFrameHdrSize = 0x20
+	r.notes = []noteRegion{
+		{vaddr: 0x160, size: 0x24, align: 4, name: ".note.gnu.build-id"},
+		{vaddr: 0x190, size: 0x20, align: 8, name: ".note.gnu.property"},
+	}
+
+	if err := r.writeSectionHeaders(); err != nil {
+		t.Fatal(err)
+	}
+
+	if r.sections[0] != (Elf64_Shdr{}) {
+		t.Fatalf("section[0] must be all zeroes, got %+v", r.sections[0])
+	}
+	byName := map[string]Elf64_Shdr{}
+	for _, s := range r.sections {
+		byName[r.readSectionName(s.Name)] = s
+	}
+	if byName[".dynstr"].Addralign != 1 {
+		t.Errorf(".dynstr Addralign = %d, want 1", byName[".dynstr"].Addralign)
+	}
+	if byName[".shstrtab"].Addralign != 1 {
+		t.Errorf(".shstrtab Addralign = %d, want 1", byName[".shstrtab"].Addralign)
+	}
+	if byName[".eh_frame_hdr"].Entsize != 0 || byName[".eh_frame_hdr"].Addralign != 4 {
+		t.Errorf(".eh_frame_hdr es=%d al=%d, want es=0 al=4", byName[".eh_frame_hdr"].Entsize, byName[".eh_frame_hdr"].Addralign)
+	}
+	if byName[".note.gnu.build-id"].Entsize != 0 || byName[".note.gnu.build-id"].Addralign != 4 {
+		t.Errorf(".note.gnu.build-id es=%d al=%d, want es=0 al=4", byName[".note.gnu.build-id"].Entsize, byName[".note.gnu.build-id"].Addralign)
+	}
+	if byName[".note.gnu.property"].Entsize != 0 || byName[".note.gnu.property"].Addralign != 8 {
+		t.Errorf(".note.gnu.property es=%d al=%d, want es=0 al=8", byName[".note.gnu.property"].Entsize, byName[".note.gnu.property"].Addralign)
+	}
+	// No .got.plt or .plt exists, so .rela.plt must NOT set SHF_INFO_LINK with sh_info=0.
+	if (byName[".rela.plt"].Flags & SHF_INFO_LINK) != 0 {
+		t.Errorf(".rela.plt set SHF_INFO_LINK with sh_info=%d", byName[".rela.plt"].Info)
+	}
+}
+
+func TestFixSymbolSectionIndicesBoundaryTLSAndUnmatched(t *testing.T) {
+	r := testRebuilderWithBytes(t, make([]byte, 0x200))
+	r.tlsVaddr = 0x100
+	r.tlsFilesz = 0x10
+	r.tlsMemsz = 0x20
+	r.sections = []Elf64_Shdr{
+		{},
+		{Type: SHT_PROGBITS, Flags: SHF_ALLOC | SHF_EXECINSTR, Addr: 0x40, Size: 0x40},        // 1: .text [0x40, 0x80)
+		{Type: SHT_PROGBITS, Flags: SHF_ALLOC | SHF_WRITE | SHF_TLS, Addr: 0x100, Size: 0x10}, // 2: .tdata
+		{Type: SHT_NOBITS, Flags: SHF_ALLOC | SHF_WRITE | SHF_TLS, Addr: 0x110, Size: 0x10},   // 3: .tbss
+		{Type: SHT_PROGBITS, Flags: SHF_ALLOC | SHF_WRITE, Addr: 0x100, Size: 0x100},          // 4: .rw [0x100, 0x200)
+	}
+	r.Symbols = []Elf64_Sym{
+		{}, // 0: undef
+		{Info: uint8(STB_GLOBAL<<4) | uint8(STT_NOTYPE), Shndx: 99, Value: 0x200}, // 1: _end (boundary of .rw)
+		{Info: uint8(STB_GLOBAL<<4) | uint8(STT_TLS), Shndx: 99, Value: 0x0},      // 2: TLS in .tdata
+		{Info: uint8(STB_GLOBAL<<4) | uint8(STT_TLS), Shndx: 99, Value: 0x14},     // 3: TLS in .tbss
+		{Info: uint8(STB_GLOBAL<<4) | uint8(STT_NOTYPE), Shndx: 99, Value: 0x0},   // 4: unmatched -> SHN_ABS
+	}
+	r.fixSymbolSectionIndices()
+
+	if r.Symbols[1].Shndx != 4 {
+		t.Errorf("_end shndx = %d, want 4", r.Symbols[1].Shndx)
+	}
+	if r.Symbols[2].Shndx != 2 {
+		t.Errorf("TLS .tdata shndx = %d, want 2", r.Symbols[2].Shndx)
+	}
+	if r.Symbols[3].Shndx != 3 {
+		t.Errorf("TLS .tbss shndx = %d, want 3", r.Symbols[3].Shndx)
+	}
+	if r.Symbols[4].Shndx != SHN_ABS {
+		t.Errorf("unmatched defined sym shndx = 0x%x, want SHN_ABS(0x%x)", r.Symbols[4].Shndx, SHN_ABS)
+	}
+}
+
+func encodeAdrpX16(pc, target uint64) uint32 {
+	deltaPages := int64((target&^0xfff)-(pc&^0xfff)) >> 12
+	immlo := uint32(deltaPages&0x3) << 29
+	immhi := uint32((deltaPages>>2)&0x7ffff) << 5
+	return 0x90000010 | immlo | immhi
+}
+
+func TestScanAArch64PltStandardAndBTI(t *testing.T) {
+	const (
+		segVaddr    uint64 = 0x1000
+		pltGotVaddr uint64 = 0x20000
+	)
+	slots := []uint64{pltGotVaddr + 24, pltGotVaddr + 32}
+
+	// Standard PLT0 (32B) + 2 x 16B entries at offset 0x20.
+	buf := make([]byte, 0x100)
+	plt0Off := 0x20
+	binary.LittleEndian.PutUint32(buf[plt0Off:], 0xa9bf7bf0) // stp x16, x30, [sp, #-16]!
+	plt0Slot := pltGotVaddr + 16
+	binary.LittleEndian.PutUint32(buf[plt0Off+4:], encodeAdrpX16(segVaddr+uint64(plt0Off+4), plt0Slot))
+	binary.LittleEndian.PutUint32(buf[plt0Off+8:], 0xf9400211|uint32(((plt0Slot&0xfff)>>3)<<10))
+	binary.LittleEndian.PutUint32(buf[plt0Off+12:], 0x91000210|uint32((plt0Slot&0xfff)<<10))
+	binary.LittleEndian.PutUint32(buf[plt0Off+16:], 0xd61f0220) // br x17
+
+	for k, slot := range slots {
+		off := plt0Off + 32 + k*16
+		binary.LittleEndian.PutUint32(buf[off:], encodeAdrpX16(segVaddr+uint64(off), slot))
+		binary.LittleEndian.PutUint32(buf[off+4:], 0xf9400211|uint32(((slot&0xfff)>>3)<<10))
+		binary.LittleEndian.PutUint32(buf[off+8:], 0x91000210|uint32((slot&0xfff)<<10))
+		binary.LittleEndian.PutUint32(buf[off+12:], 0xd61f0220)
+	}
+
+	vaddr, size, entSize, ok := scanAArch64Plt(buf, segVaddr, slots, pltGotVaddr)
+	if !ok || vaddr != segVaddr+uint64(plt0Off) || size != 32+32 || entSize != 16 {
+		t.Fatalf("standard PLT = (0x%x, 0x%x, %d, %v), want (0x%x, 0x40, 16, true)",
+			vaddr, size, entSize, ok, segVaddr+uint64(plt0Off))
+	}
+
+	// BTI 24-byte entries without PLT0.
+	btiBuf := make([]byte, 0x100)
+	for k, slot := range slots {
+		off := 0x10 + k*24
+		binary.LittleEndian.PutUint32(btiBuf[off:], 0xd503245f) // bti c
+		binary.LittleEndian.PutUint32(btiBuf[off+4:], encodeAdrpX16(segVaddr+uint64(off+4), slot))
+		binary.LittleEndian.PutUint32(btiBuf[off+8:], 0xf9400211|uint32(((slot&0xfff)>>3)<<10))
+		binary.LittleEndian.PutUint32(btiBuf[off+12:], 0x91000210|uint32((slot&0xfff)<<10))
+		binary.LittleEndian.PutUint32(btiBuf[off+16:], 0xd61f0220)
+		binary.LittleEndian.PutUint32(btiBuf[off+20:], 0xd503201f) // nop
+	}
+	vaddr, size, entSize, ok = scanAArch64Plt(btiBuf, segVaddr, slots, pltGotVaddr)
+	if !ok || vaddr != segVaddr+0x10 || size != 48 || entSize != 24 {
+		t.Fatalf("BTI PLT = (0x%x, 0x%x, %d, %v), want (0x%x, 0x30, 24, true)",
+			vaddr, size, entSize, ok, segVaddr+0x10)
+	}
+}
+
+func TestCalculateVerneedSizeLLDSeparatedLayout(t *testing.T) {
+	// LLD places all Elf64_Verneed structs first, then all Elf64_Vernaux structs.
+	buf := make([]byte, 0x100)
+	base := 0x20
+	// Verneed[0]: cnt=1, aux=0x20 (points to +0x20), next=0x10
+	binary.LittleEndian.PutUint16(buf[base+0:], 1)
+	binary.LittleEndian.PutUint16(buf[base+2:], 1)
+	binary.LittleEndian.PutUint32(buf[base+8:], 0x20)
+	binary.LittleEndian.PutUint32(buf[base+12:], 0x10)
+	// Verneed[1]: cnt=1, aux=0x20 (points to +0x30), next=0
+	binary.LittleEndian.PutUint16(buf[base+0x10:], 1)
+	binary.LittleEndian.PutUint16(buf[base+0x12:], 1)
+	binary.LittleEndian.PutUint32(buf[base+0x18:], 0x20)
+	binary.LittleEndian.PutUint32(buf[base+0x1c:], 0)
+	// Vernaux[0] at +0x20 (next=0), Vernaux[1] at +0x30 (next=0)
+
+	r, _ := testReaderForBlob(t, buf)
+	r.Phdrs = []Elf64_Phdr{{Type: PT_LOAD, Vaddr: 0, Offset: 0, Memsz: 0x100}}
+	r.verneedVaddr = uint64(base)
+	r.verneedNum = 2
+
+	if got := r.calculateVerneedSize(); got != 0x40 {
+		t.Fatalf("LLD verneed size = 0x%x, want 0x40", got)
+	}
+}
+
+func TestRebuildFileLayoutNonZeroMinVaddrAndPreservesBss(t *testing.T) {
+	// Segment starts at Vaddr=0x4000 with Align=0x4000; PT_GNU_STACK has Vaddr=0.
+	// Also put live RAM bytes in the .bss tail (offset 0x18..0x20 beyond Filesz=0x18).
+	dump := make([]byte, 0x200)
+	const ramBssSentinel = uint64(0xdeadbeefcafebabe)
+	binary.LittleEndian.PutUint64(dump[0x18:], ramBssSentinel)
+
+	r, _ := testReaderForBlob(t, dump)
+	r.BaseAddr = 0x7000000000
+	r.ElfHeader = &Elf64_Ehdr{
+		Magic: [4]byte{0x7f, 'E', 'L', 'F'}, Class: ELFCLASS64, Data: ELFDATA2LSB,
+		IdentVersion: 1, Type: ET_DYN, Machine: EM_AARCH64, Version: 1, Ehsize: sizeofEhdr,
+	}
+	r.Phdrs = []Elf64_Phdr{
+		{Type: PT_LOAD, Flags: PF_R | PF_W, Offset: 0, Vaddr: 0x4000, Filesz: 0x18, Memsz: 0x20, Align: 0x4000},
+		{Type: PT_GNU_STACK, Flags: PF_R | PF_W, Offset: 0, Vaddr: 0, Filesz: 0, Memsz: 0, Align: 0},
+	}
+
+	outPath := filepath.Join(t.TempDir(), "out.so")
+	reb, err := NewElfRebuilder(r, outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reb.OutFile.Close() })
+
+	if _, err := reb.rebuildFileLayout(); err != nil {
+		t.Fatal(err)
+	}
+	if reb.Phdrs[1].Offset != 0 || reb.Phdrs[1].Vaddr != 0 {
+		t.Fatalf("PT_GNU_STACK underflowed: offset=0x%x vaddr=0x%x", reb.Phdrs[1].Offset, reb.Phdrs[1].Vaddr)
+	}
+	if reb.Phdrs[0].Offset%reb.Phdrs[0].Align != reb.Phdrs[0].Vaddr%reb.Phdrs[0].Align {
+		t.Fatalf("PT_LOAD align congruence broken: off=0x%x va=0x%x al=0x%x",
+			reb.Phdrs[0].Offset, reb.Phdrs[0].Vaddr, reb.Phdrs[0].Align)
+	}
+	if got := reb.readUint64OutAt(reb.Phdrs[0].Offset + 0x18); got != ramBssSentinel {
+		t.Fatalf("RAM .bss bytes were not preserved: got 0x%x, want 0x%x", got, ramBssSentinel)
+	}
+}
+
+func TestCheckerCatchesSpecViolations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spec-bad.so")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ehdr := Elf64_Ehdr{
+		Magic: [4]byte{0x7f, 'E', 'L', 'F'}, Class: ELFCLASS64, Data: ELFDATA2LSB,
+		IdentVersion: 1, Type: ET_DYN, Machine: EM_AARCH64, Version: 1,
+		Ehsize: sizeofEhdr, Phentsize: sizeofPhdr, Phnum: 1, PhdrOffset: sizeofEhdr,
+		ShdrOffset: 0x100, Shentsize: sizeofShdr, Shnum: 3, Shstrndx: 0,
+	}
+	phdrs := []Elf64_Phdr{{Type: PT_LOAD, Flags: PF_R, Offset: 0, Vaddr: 0, Filesz: 0x200, Memsz: 0x200, Align: 0x1000}}
+	shdrs := []Elf64_Shdr{
+		{Addralign: 8}, // bad: non-zero null section
+		{Type: SHT_RELA, Flags: SHF_ALLOC | SHF_INFO_LINK, Addr: 0x80, Offset: 0x80, Size: 0x20, Info: 0, Addralign: 8}, // bad: SHF_INFO_LINK with info=0
+		{Type: SHT_PROGBITS, Flags: SHF_ALLOC, Addr: 0x90, Offset: 0x90, Size: 0x20, Addralign: 8},                      // bad: overlaps section 1
+	}
+	buf := make([]byte, 0x200)
+	var b bytes.Buffer
+	_ = binary.Write(&b, binary.LittleEndian, &ehdr)
+	copy(buf[0:], b.Bytes())
+	b.Reset()
+	_ = binary.Write(&b, binary.LittleEndian, phdrs)
+	copy(buf[sizeofEhdr:], b.Bytes())
+	b.Reset()
+	_ = binary.Write(&b, binary.LittleEndian, shdrs)
+	copy(buf[0x100:], b.Bytes())
+	if _, err := f.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	issues := CheckFixedElf(log.NewWithOptions(io.Discard, log.Options{}), path, 0)
+	for _, want := range []string{"shdr[0]:non_zero_null_section", "bad_info_link", "shdr:overlap"} {
+		if !containsIssue(issues, want) {
+			t.Errorf("expected issue %q, got %v", want, issues)
+		}
 	}
 }

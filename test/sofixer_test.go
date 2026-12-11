@@ -321,23 +321,28 @@ func TestSampleDumps(t *testing.T) {
 	repoRoot := "../samples"
 
 	samples := []struct {
-		file string
-		base uint64
-		name string
+		file         string
+		base         uint64
+		name         string
+		wantSections []string
 	}{
-		{"libjiagu.so_dump_0x759b2b2000.so", 0x759b2b2000, "jiagu"},
-		{"libdexprotector.so_dump_0x6ddc6d8000.so", 0x6ddc6d8000, "dexprotector"},
-		{"saitcza.so_dump_0x76c8436000.so", 0x76c8436000, "saitcza"},
-		{"libstubiest.so_dump_0x7572b00000.so", 0x7572b00000, "stubiest"},
-		{"libSt9w.so_dump_0x7366c6e000.so", 0x7366c6e000, "St9w"},
-		{"libriskdetector.so_dump_0x6f3d8f4000.so", 0x6f3d8f4000, "riskdetector"},
-		{"libhunter.so_dump_0x6bfda14000.so", 0x6bfda14000, "hunter"},
-		{"libuseard.so_dump_0x71fcfa8000.so", 0x71fcfa8000, "useard"},
-		{"libhjqqi.so_dump_0x76d8733000.so", 0x76d8733000, "hjqqi"},
-		{"libqvjgup_0x76eb6d9000.so", 0x76eb6d9000, "qvjgup"},
-		{"libwcyrugw.so_dump_0x76d8714000.so", 0x76d8714000, "wcyrugw"},
-		{"libso_pdr_0x6ce858f000.so", 0x6ce858f000, "so_pdr"},
-		{"libbhiak_0x6c18908000.so.BAK", 0x6c18908000, "bhiak"},
+		{"libjiagu.so_dump_0x759b2b2000.so", 0x759b2b2000, "jiagu", []string{".plt", ".eh_frame"}},
+		{"libdexprotector.so_dump_0x6ddc6d8000.so", 0x6ddc6d8000, "dexprotector", nil},
+		{"saitcza.so_dump_0x76c8436000.so", 0x76c8436000, "saitcza", []string{".plt", ".eh_frame"}},
+		{"libstubiest.so_dump_0x7572b00000.so", 0x7572b00000, "stubiest", []string{".note.gnu.build-id", ".note.android.ident", ".plt", ".eh_frame"}},
+		{"libSt9w.so_dump_0x7366c6e000.so", 0x7366c6e000, "St9w", []string{".plt", ".eh_frame"}},
+		{"libriskdetector.so_dump_0x6f3d8f4000.so", 0x6f3d8f4000, "riskdetector", []string{".plt", ".eh_frame"}},
+		{"libhunter.so_dump_0x6bfda14000.so", 0x6bfda14000, "hunter", []string{".plt", ".eh_frame"}},
+		{"libuseard.so_dump_0x71fcfa8000.so", 0x71fcfa8000, "useard", []string{".plt", ".eh_frame"}},
+		{"libhjqqi.so_dump_0x76d8733000.so", 0x76d8733000, "hjqqi", []string{".plt", ".eh_frame"}},
+		{"libqvjgup_0x76eb6d9000.so", 0x76eb6d9000, "qvjgup", []string{".plt", ".eh_frame"}},
+		{"libwcyrugw.so_dump_0x76d8714000.so", 0x76d8714000, "wcyrugw", []string{".plt", ".eh_frame"}},
+		{"libso_pdr_0x6ce858f000.so", 0x6ce858f000, "so_pdr", []string{".plt", ".eh_frame"}},
+		{"libbhiak_0x6c18908000.so.BAK", 0x6c18908000, "bhiak", []string{".plt", ".eh_frame"}},
+		// Android 16 live RAM dumps covering APS2 packed relocs, RELR bitmaps,
+		// BTI PLT stubs, 8-byte .note.gnu.property, DT_VERDEF, and PT_TLS (.tdata/.tbss).
+		{"libz.so_0x75dd814000.bin", 0x75dd814000, "android16_libz", []string{".note.gnu.property", ".android.rela.dyn", ".relr.dyn", ".plt", ".eh_frame", ".got", ".got.plt"}},
+		{"libc.so_0x760f88f000.bin", 0x760f88f000, "android16_libc", []string{".note.gnu.property", ".gnu.version_d", ".gnu.version_r", ".tdata", ".tbss", ".plt", ".eh_frame", ".got", ".got.plt"}},
 	}
 
 	for _, s := range samples {
@@ -391,24 +396,27 @@ func TestSampleDumps(t *testing.T) {
 				t.Error("dynamic section missing SYMTAB or STRTAB")
 			}
 
-			// Verify section headers
-			secOut, err := exec.Command("readelf", "-S", outputPath).CombinedOutput()
+			// Verify section headers (wide mode so long names like .note.gnu.property are not truncated)
+			secOut, err := exec.Command("readelf", "-W", "-S", outputPath).CombinedOutput()
 			if err != nil {
 				t.Errorf("readelf -S failed: %v", err)
 				return
 			}
 			secStr := string(secOut)
-			for _, name := range []string{".dynsym", ".dynstr", ".shstrtab"} {
+			for _, name := range append([]string{".dynsym", ".dynstr", ".shstrtab"}, s.wantSections...) {
 				if !strings.Contains(secStr, name) {
 					t.Errorf("output missing section %q", name)
 				}
 			}
 
-			// Verify defined function symbols have valid section indices
+			// Verify defined function symbols have valid section indices and no BAD[...] entries exist.
 			symOut, err := exec.Command("readelf", "--dyn-syms", outputPath).CombinedOutput()
 			if err != nil {
 				t.Errorf("readelf --dyn-syms failed: %v", err)
 				return
+			}
+			if strings.Contains(string(symOut), "BAD[") {
+				t.Errorf("readelf --dyn-syms reported out-of-range section index (BAD[...]):\n%s", symOut)
 			}
 			for line := range strings.SplitSeq(string(symOut), "\n") {
 				fields := strings.Fields(line)
@@ -416,6 +424,21 @@ func TestSampleDumps(t *testing.T) {
 					ndx := fields[6]
 					if ndx == "0" || ndx == "UND" {
 						t.Errorf("defined function symbol has invalid section index (Ndx=%s): %s", ndx, line)
+					}
+				}
+			}
+
+			// Verify llvm-objdump parses headers (and resolves @plt stubs when .plt exists) cleanly.
+			if _, err := exec.LookPath("llvm-objdump"); err == nil {
+				if out, err := exec.Command("llvm-objdump", "-h", outputPath).CombinedOutput(); err != nil {
+					t.Errorf("llvm-objdump -h failed: %v\n%s", err, out)
+				}
+				if strings.Contains(secStr, ".plt ") {
+					pltOut, err := exec.Command("llvm-objdump", "-d", "--section=.plt", outputPath).CombinedOutput()
+					if err != nil {
+						t.Errorf("llvm-objdump -d --section=.plt failed: %v\n%s", err, pltOut)
+					} else if !strings.Contains(string(pltOut), "@plt>:") {
+						t.Errorf("llvm-objdump .plt disassembly did not resolve any @plt labels")
 					}
 				}
 			}
