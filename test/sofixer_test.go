@@ -320,12 +320,13 @@ func TestSampleDumps(t *testing.T) {
 	}
 	repoRoot := "../samples"
 
-	samples := []struct {
+	type sample struct {
 		file         string
 		base         uint64
 		name         string
 		wantSections []string
-	}{
+	}
+	samples := []sample{
 		{"libjiagu.so_dump_0x759b2b2000.so", 0x759b2b2000, "jiagu", []string{".plt", ".eh_frame"}},
 		{"libdexprotector.so_dump_0x6ddc6d8000.so", 0x6ddc6d8000, "dexprotector", nil},
 		{"saitcza.so_dump_0x76c8436000.so", 0x76c8436000, "saitcza", []string{".plt", ".eh_frame"}},
@@ -339,12 +340,21 @@ func TestSampleDumps(t *testing.T) {
 		{"libwcyrugw.so_dump_0x76d8714000.so", 0x76d8714000, "wcyrugw", []string{".plt", ".eh_frame"}},
 		{"libso_pdr_0x6ce858f000.so", 0x6ce858f000, "so_pdr", []string{".plt", ".eh_frame"}},
 		{"libbhiak_0x6c18908000.so.BAK", 0x6c18908000, "bhiak", []string{".plt", ".eh_frame"}},
+	}
+	optional := []sample{
 		// Android 16 live RAM dumps covering APS2 packed relocs, RELR bitmaps,
 		// BTI PLT stubs, 8-byte .note.gnu.property, DT_VERDEF, and PT_TLS (.tdata/.tbss).
 		{"libz.so_0x75dd814000.bin", 0x75dd814000, "android16_libz", []string{".note.gnu.property", ".android.rela.dyn", ".relr.dyn", ".plt", ".eh_frame", ".got", ".got.plt"}},
 		{"libc.so_0x760f88f000.bin", 0x760f88f000, "android16_libc", []string{".note.gnu.property", ".gnu.version_d", ".gnu.version_r", ".tdata", ".tbss", ".plt", ".eh_frame", ".got", ".got.plt"}},
 	}
 
+	for _, s := range optional {
+		if _, err := os.Stat(filepath.Join(repoRoot, s.file)); os.IsNotExist(err) {
+			t.Logf("optional local dump %s absent", s.file)
+			continue
+		}
+		samples = append(samples, s)
+	}
 	for _, s := range samples {
 		t.Run(s.name, func(t *testing.T) {
 			t.Parallel()

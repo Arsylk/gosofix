@@ -10,3 +10,7 @@ dist
 ghidrassist_analysis.db
 ghidrassist_rlhf.db
 ghidrassist_chat_artifacts/
+
+# Local sino tool artifacts
+sino-valuate.db
+sino-tui.log

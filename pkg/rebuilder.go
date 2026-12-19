@@ -45,7 +45,7 @@ func NewElfRebuilder(reader *ElfReader, outputPath string) (*ElfRebuilder, error
 func (r *ElfRebuilder) WriteFixedElf() error {
 	totalSize, err := r.rebuildFileLayout()
 	if err != nil {
-		return fmt.Errorf("failed to rebuild file layout: %w", err)
+		return fmt.Errorf("failed to rebuild file layout: %w", r.withTruncationHint(err))
 	}
 	r.TotalSize = totalSize
 
@@ -771,7 +771,7 @@ func (r *ElfRebuilder) rebuildFileLayout() (uint64, error) {
 		}
 		minNeed := min(phdr.Filesz, phdr.Memsz)
 		if phdr.Offset > fileSize || minNeed > fileSize-phdr.Offset {
-			return 0, fmt.Errorf("phdr %d source range exceeds dump: offset=%d filesz=%d file_size=%d", i, phdr.Offset, minNeed, fileSize)
+			return 0, &truncatedInputError{fmt.Sprintf("phdr %d source range exceeds dump: offset=%d filesz=%d file_size=%d", i, phdr.Offset, minNeed, fileSize)}
 		}
 		minVaddr = min(minVaddr, phdr.Vaddr)
 		maxVaddr = max(maxVaddr, end)

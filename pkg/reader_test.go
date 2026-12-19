@@ -376,14 +376,16 @@ func TestReadElfMetadataReportsBadSymbolLink(t *testing.T) {
 	}
 }
 
-func TestComputeRelaRelativeNormalizesAbsoluteAddend(t *testing.T) {
+func TestNormalizeRelaRelativeAbsoluteAddend(t *testing.T) {
 	const base = uint64(0x7000000000)
 	r := testRebuilderWithBytes(t, make([]byte, 8))
 	r.BaseAddr = base
 	r.Phdrs = []Elf64_Phdr{{Type: PT_LOAD, Vaddr: 0, Memsz: 0x1000}}
 	rela := Elf64_Rela{Info: uint64(R_AARCH64_RELATIVE), Addend: int64(base + 0x420)}
-	if got := r.computeRelaValue(&rela, 0); got != 0x420 {
-		t.Fatalf("computeRelaValue(RELATIVE) = 0x%x, want 0x420", got)
+	list := []Elf64_Rela{rela}
+	r.normalizeRelaOffsets(list)
+	if got := list[0].Addend; got != 0x420 {
+		t.Fatalf("RELATIVE addend = 0x%x, want 0x420", got)
 	}
 }
 

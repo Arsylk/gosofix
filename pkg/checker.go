@@ -57,10 +57,17 @@ func checkFixedElfWithLabel(lg *log.Logger, path string, displayPath string, bas
 	// 3. Section header & PT_DYNAMIC consistency
 	issues = append(issues, checkSectionHeadersConsistency(meta)...)
 
-	// 4. Residual in-module absolute addresses in writable data segments
-	if baseAddr != 0 {
-		residuals := scanResidualAddresses(lg, file, meta, baseAddr)
-		issues = append(issues, residuals...)
+	// Re-read the emitted dynamic table independently, including its
+	// terminator. The output already has normalized virtual addresses.
+	reader := ElfReader{File: file, Phdrs: meta.phdrs, logger: log.New(io.Discard)}
+	if err := reader.ReadDyns(); err != nil {
+		issues = append(issues, "dynamic:"+err.Error())
+	} else if baseAddr != 0 {
+		if err := reader.ReadRelocs(); err != nil {
+			issues = append(issues, "relocations:"+err.Error())
+		} else {
+			issues = append(issues, scanResidualAddresses(lg, file, meta, baseAddr, reader.residualExclusions())...)
+		}
 	}
 
 	if len(issues) == 0 {
@@ -382,7 +389,7 @@ func readString(data []byte, offset uint32) string {
 
 // scanResidualAddresses scans writable PT_LOAD segments for pointer-aligned
 // values that fall within a PT_LOAD's runtime range.
-func scanResidualAddresses(lg *log.Logger, file *os.File, meta *elfMetadata, baseAddr uint64) []string {
+func scanResidualAddresses(lg *log.Logger, file *os.File, meta *elfMetadata, baseAddr uint64, excluded []interval) []string {
 	var issues []string
 	var totalScanned, totalResiduals int
 
@@ -402,9 +409,14 @@ func scanResidualAddresses(lg *log.Logger, file *os.File, meta *elfMetadata, bas
 		data = data[:n]
 
 		alignedStart := int(AlignUp(p.Offset, sizeofPtr) - p.Offset)
+		remaining := excluded
 		for off := alignedStart; off+sizeofPtr <= len(data); off += sizeofPtr {
+			if skipResidualWord(&remaining, p.Vaddr+uint64(off)) {
+				continue
+			}
+			totalScanned++
 			val := binary.LittleEndian.Uint64(data[off : off+sizeofPtr])
-			rebased, ok := rebaseInLoad(meta.phdrs, baseAddr, val)
+			rebased, ok := rebaseInLoad(meta.phdrs, baseAddr, val, false)
 			if !ok {
 				continue
 			}
@@ -421,7 +433,6 @@ func scanResidualAddresses(lg *log.Logger, file *os.File, meta *elfMetadata, bas
 				)
 			}
 		}
-		totalScanned += (len(data) - alignedStart) / sizeofPtr
 	}
 
 	if totalResiduals > 0 {

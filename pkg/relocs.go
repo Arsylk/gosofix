@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/charmbracelet/log"
 )
@@ -233,7 +234,17 @@ func (r *ElfRebuilder) computeRelaValueWithSlot(rela *Elf64_Rela, currentVal uin
 		return v
 	}
 	if relocType == R_AARCH64_RELATIVE {
-		return r.normalizeLoadedAddressValue(uint64(rela.Addend))
+		// Undo the loader's base + addend even for signed addends or
+		// addresses outside the loads. A different value is live state:
+		// never resurrect a cleared slot or discard a redirection.
+		if currentVal == 0 {
+			return 0
+		}
+		addend := uint64(rela.Addend)
+		if currentVal == r.BaseAddr+addend {
+			return addend
+		}
+		return r.normalizeLoadedAddressValue(currentVal)
 	}
 	if S == 0 && currentVal != 0 {
 		return r.normalizeLoadedAddressValue(currentVal)
@@ -289,11 +300,11 @@ type relaTable struct {
 	list []Elf64_Rela
 }
 
-func (r *ElfRebuilder) relTables() []relTable {
+func (r *ElfReader) relTables() []relTable {
 	return []relTable{{"rel", r.Rel}, {"jmprel", r.JmpRel}, {"android_rel", r.AndroidRel}}
 }
 
-func (r *ElfRebuilder) relaTables() []relaTable {
+func (r *ElfReader) relaTables() []relaTable {
 	return []relaTable{{"rela", r.Rela}, {"jmprela", r.JmpRela}, {"android_rela", r.AndroidRela}}
 }
 
@@ -470,6 +481,56 @@ func (r *ElfRebuilder) writeRelocationTables() error {
 	return nil
 }
 
+// residualExclusions lists virtual ranges whose contents have explicit
+// semantics, even when their bits happen to look like runtime pointers.
+func (r *ElfReader) residualExclusions() []interval {
+	var ranges []interval
+	add := func(start, size uint64) {
+		if size != 0 && start+size >= start {
+			ranges = append(ranges, interval{start, start + size})
+		}
+	}
+	add(r.dynamicVaddr, r.dynamicSize)
+	add(r.symtabVaddr, uint64(len(r.Symbols))*sizeofSym)
+	add(r.relVaddr, r.relSize)
+	add(r.relaVaddr, r.relaSize)
+	add(r.jmprelVaddr, r.jmprelSize)
+	add(r.androidRelVaddr, r.androidRelSize)
+	add(r.androidRelaVaddr, r.androidRelaSize)
+	add(r.relrVaddr, r.relrSize)
+	protect := func(addr uint64, typ RelocationType, sym uint32) {
+		if !isPreserveAsIsRelocation(typ) {
+			return
+		}
+		size := uint64(sizeofPtr)
+		if typ == R_AARCH64_COPY && int(sym) < len(r.Symbols) && r.Symbols[sym].Size != 0 {
+			size = r.Symbols[sym].Size
+		}
+		add(addr, size)
+	}
+	for _, t := range r.relTables() {
+		for _, rel := range t.list {
+			protect(rel.Offset, rel.Type(), rel.Sym())
+		}
+	}
+	for _, t := range r.relaTables() {
+		for _, rel := range t.list {
+			protect(rel.Offset, rel.Type(), rel.Sym())
+		}
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
+	return ranges
+}
+
+// Advance through sorted ranges as the scan visits successive words.
+// Even a partial overlap (e.g. a short COPY) protects the entire word.
+func skipResidualWord(ranges *[]interval, addr uint64) bool {
+	for len(*ranges) > 0 && (*ranges)[0].end <= addr {
+		*ranges = (*ranges)[1:]
+	}
+	return len(*ranges) > 0 && (*ranges)[0].start < addr+sizeofPtr
+}
+
 // patchResidualBasePointers scans writable PT_LOAD segments (including
 // RAM-dumped .bss) for leftover in-module base+offset pointers and normalizes
 // them in memory, preserving all other RAM values verbatim.
@@ -479,14 +540,7 @@ func (r *ElfRebuilder) patchResidualBasePointers() error {
 	}
 
 	debug := r.logger.GetLevel() == log.DebugLevel
-	var dynStart, dynEnd uint64
-	if r.dynamicVaddr != 0 && r.dynamicSize != 0 {
-		if off, ok := r.vaddrToFileOffset(r.dynamicVaddr); ok {
-			dynStart = off
-			dynEnd = off + r.dynamicSize
-		}
-	}
-
+	excluded := r.residualExclusions()
 	patchedCount := 0
 	for _, phdr := range r.Phdrs {
 		// Only writable data segments are safe to scan. Read-only PT_LOAD ranges
@@ -506,9 +560,10 @@ func (r *ElfRebuilder) patchResidualBasePointers() error {
 
 		alignedStart := AlignUp(phdr.Offset, sizeofPtr) - phdr.Offset
 		dirty := false
+		remaining := excluded
 		for rel := alignedStart; rel+sizeofPtr <= uint64(len(buf)); rel += sizeofPtr {
 			absOff := phdr.Offset + rel
-			if dynEnd > dynStart && absOff >= dynStart && absOff < dynEnd {
+			if skipResidualWord(&remaining, phdr.Vaddr+rel) {
 				continue
 			}
 

@@ -9,6 +9,7 @@ package sofixer
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -186,6 +187,46 @@ func pathsReferToSameFile(inputPath, outputPath string) (bool, error) {
 	return filepath.Clean(inputAbs) == filepath.Clean(outputAbs), nil
 }
 
+// truncatedInputError marks a table read that runs past the end of the input
+// file, so callers can tell a truncated dump from a malformed one.
+type truncatedInputError struct{ msg string }
+
+func (e *truncatedInputError) Error() string { return e.msg }
+
+// truncatedDumpHint is appended when the program headers themselves describe
+// more bytes than the file holds: the usual cause is a dumper that wrote only
+// the first VMA of a library mapped as several segments.
+const truncatedDumpHint = "hint: input appears to be a single segment of a multi-segment ELF mapping; dump all segments of the library or use /proc/<pid>/map_files/"
+
+// withTruncationHint appends truncatedDumpHint to err when err is a past-EOF
+// read and a PT_LOAD or PT_DYNAMIC segment extends beyond the input file.
+func (r *ElfReader) withTruncationHint(err error) error {
+	var te *truncatedInputError
+	if err == nil || !errors.As(err, &te) || r.File == nil {
+		return err
+	}
+	info, statErr := r.File.Stat()
+	if statErr != nil {
+		return err
+	}
+	size := uint64(info.Size())
+	for _, p := range r.Phdrs {
+		var length uint64
+		switch p.Type {
+		case PT_LOAD:
+			length = p.Filesz
+		case PT_DYNAMIC:
+			length = max(p.Filesz, p.Memsz)
+		default:
+			continue
+		}
+		if p.Offset > size || length > size-p.Offset {
+			return fmt.Errorf("%w; %s", err, truncatedDumpHint)
+		}
+	}
+	return err
+}
+
 // readArray reads exactly 'count' elements of type T from file at the given
 // offset. A truncated table is a fatal format error; callers depend on the
 // returned slice length matching the advertised ELF metadata.
@@ -207,11 +248,11 @@ func readArray[T any](file *os.File, offset uint64, count uint64, name string) (
 	}
 	fileSize := uint64(info.Size())
 	if offset >= fileSize {
-		return nil, fmt.Errorf("readArray %s: offset 0x%x past file size 0x%x", name, offset, fileSize)
+		return nil, &truncatedInputError{fmt.Sprintf("readArray %s: offset 0x%x past file size 0x%x", name, offset, fileSize)}
 	}
 	maxCount := (fileSize - offset) / elemSize
 	if count > maxCount {
-		return nil, fmt.Errorf("readArray %s: truncated table requested=%d max=%d elem_size=%d", name, count, maxCount, elemSize)
+		return nil, &truncatedInputError{fmt.Sprintf("readArray %s: truncated table requested=%d max=%d elem_size=%d", name, count, maxCount, elemSize)}
 	}
 
 	raw := make([]byte, count*elemSize)

@@ -115,8 +115,8 @@ When Android's dynamic linker loads a shared library, it maps segments at an ASL
 | ELF Header (`e_entry`, `e_shoff`, `e_shnum`, `e_shstrndx`) | Validates ELF64/AArch64 header, normalizes `e_entry` against `PT_LOAD`, updates section table pointers |
 | Program Headers (`Elf64_Phdr`) | Aligns `p_offset` with `p_vaddr` (`p_offset % p_align == p_vaddr % p_align`), keeps `PT_LOAD.Filesz = Memsz` to retain `.bss`, preserves `PT_GNU_STACK` at zero |
 | Dynamic Section (`.dynamic`) | Normalizes address tags (`DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_JMPREL`, `DT_VERDEF`, etc.) and zero-pads trailing `DT_NULL` slots to match `PT_DYNAMIC.Memsz` |
-| Symbol Table (`.dynsym`) | Normalizes defined non-TLS/non-COMMON `st_value` and remaps every `st_shndx` (including boundary symbols and `STT_TLS`) |
-| Relocations (`RELA`, `REL`, `JMPREL`, `APS2`/`APA1`/`APR1`, `RELR`) | Normalizes in-module targets and `RELATIVE`/`IRELATIVE` addends; preserves external/runtime/PAC/TLS/COPY/PREL64 slot values |
+| Symbol Table (`.dynsym`) | Normalizes section-defined non-TLS `st_value`, preserves absolute values and remaps every `st_shndx` (including boundary symbols and `STT_TLS`) |
+| Relocations (`RELA`, `REL`, `JMPREL`, `APS2`/`APA1`/`APR1`, `RELR`) | Reverses matching `RELATIVE` fixups and normalizes in-module pointers. Cleared slots stay zero. Runtime redirections and relocation addends are handled independently. |
 | Init/Fini/Preinit Arrays | Normalizes in-module function pointers |
 | Residual Writable Scan | Scans 8-byte aligned words in writable `PT_LOAD` segments (including `.bss`) and rebases leftover in-module pointers without touching external values |
 | Section Headers | Reconstructs `.plt`, `.eh_frame`, `.eh_frame_hdr`, `.got`, `.got.plt`, `.note.*`, `.gnu.version*`, `.tdata`/`.tbss`, `.interp`, and `PT_LOAD` coverage sections |
@@ -144,7 +144,7 @@ go test -race -count=1 ./...
 xmake test
 ```
 
-The test suite (`cmd/`, `pkg/`, `test/`) covers unit tests for header validation, packed/RELR relocations, PLT/version/layout recovery, ELF64 checker rules, CLI argument parsing, and end-to-end regression tests across 15 real-world Android ARM64 memory dumps (including Android 16 `APS2`+`RELR`+`BTI PLT`+`PT_TLS`+`DT_VERDEF` dumps) validated with `readelf` and `llvm-objdump`.
+The test suite (`cmd/`, `pkg/`, `test/`) covers unit tests for header validation, packed/RELR relocations, PLT/version/layout recovery, ELF64 checker rules, CLI argument parsing, and end-to-end regression tests across 13 committed dumps validated with `readelf` and `llvm-objdump`. Generated inputs exercise packed relocations, TLS and version definitions. The suite also checks two optional local dumps of `libc` and `libz` when present.
 
 ## Limitations
 

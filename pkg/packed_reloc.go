@@ -452,11 +452,11 @@ func (r *ElfReader) readBoundedBlob(fileOffset uint64, size uint64, name string)
 	if info, err := r.File.Stat(); err == nil {
 		fileSize := uint64(info.Size())
 		if fileOffset >= fileSize {
-			return nil, fmt.Errorf("%s:offset_past_eof offset=0x%x file_size=0x%x", name, fileOffset, fileSize)
+			return nil, &truncatedInputError{fmt.Sprintf("%s:offset_past_eof offset=0x%x file_size=0x%x", name, fileOffset, fileSize)}
 		}
 		remaining := fileSize - fileOffset
 		if size > remaining {
-			return nil, fmt.Errorf("%s:truncated_blob requested=%d remaining=%d", name, size, remaining)
+			return nil, &truncatedInputError{fmt.Sprintf("%s:truncated_blob requested=%d remaining=%d", name, size, remaining)}
 		}
 	}
 	buf := make([]byte, size)

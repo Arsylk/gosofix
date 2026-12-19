@@ -137,12 +137,12 @@ func (r *ElfReader) Read() error {
 
 	// 3. Read Dynamic Section (DT)
 	if err := r.ReadDyns(); err != nil {
-		return fmt.Errorf("failed to read dynamic section: %w", err)
+		return fmt.Errorf("failed to read dynamic section: %w", r.withTruncationHint(err))
 	}
 
 	// 4. Read Relocations (REL/RELA)
 	if err := r.ReadRelocs(); err != nil {
-		return fmt.Errorf("failed to read relocations: %w", err)
+		return fmt.Errorf("failed to read relocations: %w", r.withTruncationHint(err))
 	}
 
 	// 5. Resolve metadata
@@ -302,25 +302,20 @@ func (r *ElfReader) ReadPhdrs() error {
 	return nil
 }
 
-// rebaseInLoad subtracts base from val when val falls inside a PT_LOAD segment's
-// runtime range [base+vaddr, base+vaddr+memsz). Returns (normalized, true) on a
-// hit and (0, false) otherwise. Shared by the reader, rebuilder, and checker so
-// the overflow/range guard lives in exactly one place.
-func rebaseInLoad(phdrs []Elf64_Phdr, base, val uint64) (uint64, bool) {
-	if base == 0 {
+// rebaseInLoad accepts one-past-the-end addresses only for section-defined
+// symbols such as _end. Data pointers must fall strictly inside the load.
+func rebaseInLoad(phdrs []Elf64_Phdr, base, val uint64, includeEnd bool) (uint64, bool) {
+	if base == 0 || val < base {
 		return 0, false
 	}
-	for _, phdr := range phdrs {
-		if phdr.Type != PT_LOAD || phdr.Memsz == 0 {
+	addr := val - base
+	for _, p := range phdrs {
+		if p.Type != PT_LOAD || p.Memsz == 0 || addr < p.Vaddr {
 			continue
 		}
-		start := base + phdr.Vaddr
-		end := start + phdr.Memsz
-		if end < start {
-			continue
-		}
-		if val >= start && val < end {
-			return val - base, true
+		offset := addr - p.Vaddr
+		if offset < p.Memsz || (includeEnd && offset == p.Memsz) {
+			return addr, true
 		}
 	}
 	return 0, false
@@ -347,7 +342,7 @@ func (r *ElfReader) vaddrToOffset(vaddr uint64) uint64 {
 }
 
 func (r *ElfReader) normalizeLoadedAddress(val uint64) (uint64, bool) {
-	return rebaseInLoad(r.Phdrs, r.BaseAddr, val)
+	return rebaseInLoad(r.Phdrs, r.BaseAddr, val, false)
 }
 
 func (r *ElfReader) normalizeLoadedAddressValue(val uint64) uint64 {
@@ -380,8 +375,7 @@ func (r *ElfReader) ReadDyns() error {
 		if dynamicPhdr.Filesz > 0 {
 			dynamicPhdr.Memsz = dynamicPhdr.Filesz
 		} else {
-			r.logger.Warn("dyn empty", "detail", "pt_dynamic has zero size")
-			return nil
+			return fmt.Errorf("empty dynamic section missing DT_NULL terminator")
 		}
 	}
 
@@ -414,7 +408,7 @@ func (r *ElfReader) ReadDyns() error {
 		// (writeDynamicSection zero-pads any trailing DT_NULL slots).
 		if entry.Tag == DT_NULL {
 			r.Dyns = r.Dyns[:i+1]
-			break
+			return nil
 		}
 		val := entry.Val
 
@@ -529,7 +523,7 @@ func (r *ElfReader) ReadDyns() error {
 		r.logger.Debug("dyn entry", "tag", entry.Tag.String(), "value", val)
 	}
 
-	return nil
+	return fmt.Errorf("dynamic section missing DT_NULL terminator")
 }
 
 // walkVersionChain walks a GNU symbol version table (.gnu.version_r or
@@ -683,14 +677,16 @@ func (r *ElfReader) readSymbols() error {
 		return fmt.Errorf("failed to read symbols: %w", err)
 	}
 
-	// Normalize symbol values. Undefined, common (alignment), and TLS
-	// (TLS-block-relative offset) symbols do not hold load-segment vaddrs.
+	// Normalize symbol values. Undefined, reserved (including ABS and COMMON),
+	// and TLS symbols do not hold load-segment vaddrs.
 	for i := range r.Symbols {
 		sym := &r.Symbols[i]
-		if sym.Shndx == SHN_UNDEF || sym.Shndx == SHN_COMMON || sym.StType() == STT_TLS {
+		if sym.Shndx == SHN_UNDEF || sym.Shndx >= SHN_LORESERVE || sym.StType() == STT_TLS {
 			continue
 		}
-		sym.Value = r.normalizeLoadedAddressValue(sym.Value)
+		if addr, ok := rebaseInLoad(r.Phdrs, r.BaseAddr, sym.Value, true); ok {
+			sym.Value = addr
+		}
 	}
 
 	return nil
